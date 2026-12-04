@@ -1,0 +1,12 @@
+﻿.env
+*.env
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+chroma_bcs515b/
+node_modules/
+cognigraph-ui/dist/
+.DS_Store
+Thumbs.db
+.vscode/
