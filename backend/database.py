@@ -55,21 +55,60 @@ def seed_chroma_if_empty():
         logging.exception("ChromaDB syllabus seeding failed; using curriculum summaries as context")
 
 
-def retrieve_node_context(node_id: str, query: str, top_k: int = 2) -> str:
+def retrieve_node_context(node_id: str, query: str, top_k: int = 4) -> str:
     try:
         seed_chroma_if_empty()
         if syllabus_collection is not None:
+            n_results = min(top_k, max(1, syllabus_collection.count()))
             results = syllabus_collection.query(
                 query_texts=[query],
-                n_results=top_k,
+                n_results=n_results,
                 where={"node_id": node_id},
+                include=["documents", "metadatas", "distances"],
             )
             chunks = results.get("documents", [[]])[0]
-            if chunks:
-                return "\n".join(chunks)
+            metadata = results.get("metadatas", [[]])[0]
+            distances = results.get("distances", [[]])[0]
+            node_context = _format_retrieved_chunks(chunks, metadata)
+
+            # Dynamic topics may not map cleanly to the BCS515B node filter.
+            # If the best node-filtered match is weak, try uploaded notes/textbooks
+            # across all topics, using the stored source metadata to exclude seed docs.
+            low_relevance = not chunks or (distances and min(distances) > 1.5)
+            if low_relevance:
+                uploaded = syllabus_collection.query(
+                    query_texts=[query],
+                    n_results=n_results,
+                    where={"source_type": {"$in": ["notes", "textbook"]}},
+                    include=["documents", "metadatas", "distances"],
+                )
+                uploaded_chunks = uploaded.get("documents", [[]])[0]
+                uploaded_metadata = uploaded.get("metadatas", [[]])[0]
+                uploaded_distances = uploaded.get("distances", [[]])[0]
+                if uploaded_chunks and (
+                    not uploaded_distances or min(uploaded_distances) <= 1.5
+                ):
+                    return _format_retrieved_chunks(uploaded_chunks, uploaded_metadata)
+
+            if node_context:
+                return node_context
     except Exception:
         logging.exception("ChromaDB syllabus query failed; using curriculum summary for %s", node_id)
     return CURRICULUM[node_id]["concept_summary"]
+
+
+def _format_retrieved_chunks(chunks: list, metadatas: list) -> str:
+    formatted = []
+    for index, chunk in enumerate(chunks):
+        metadata = metadatas[index] if index < len(metadatas) else {}
+        source = metadata.get("source")
+        if source:
+            page = metadata.get("page")
+            citation = f"Source: {source}" + (f" | page {page}" if page else "")
+            formatted.append(f"{citation}\n{chunk}")
+        else:
+            formatted.append(chunk)
+    return "\n\n".join(formatted)
 
 
 def get_or_create_student_dag(student_id: str) -> dict:
