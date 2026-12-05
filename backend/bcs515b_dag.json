@@ -1,0 +1,107 @@
+{
+  "M1_AGENTS": {
+    "title": "Intelligent Agents & Rationality",
+    "module": 1,
+    "prereqs": [],
+    "concept_summary": "An agent perceives its environment via sensors and acts via actuators. A rational agent maximizes expected performance measure given percept sequence and prior knowledge.",
+    "leak_regex": "(?i)(PEAS|performance measure|rationality maximizes)"
+  },
+  "M1_PEAS": {
+    "title": "Task Environments & PEAS",
+    "module": 1,
+    "prereqs": ["M1_AGENTS"],
+    "concept_summary": "PEAS stands for Performance measure, Environment, Actuators, and Sensors. Environments are classified as fully/partially observable, deterministic/stochastic, episodic/sequential, static/dynamic, discrete/continuous.",
+    "leak_regex": "(?i)(Performance, Environment, Actuators, Sensors)"
+  },
+  "M2_STATE": {
+    "title": "State-Space Formulation",
+    "module": 2,
+    "prereqs": ["M1_PEAS"],
+    "concept_summary": "A search problem is defined by Initial State, Actions, Transition Model, Goal Test, and Path Cost function.",
+    "leak_regex": "(?i)(initial state.*goal test.*path cost)"
+  },
+  "M2_BFS_DFS": {
+    "title": "Uninformed Search: BFS & DFS",
+    "module": 2,
+    "prereqs": ["M2_STATE"],
+    "concept_summary": "BFS uses a FIFO queue, is complete and optimal for unit step costs with O(b^d) time/space. DFS uses a LIFO stack with O(bm) space, not optimal.",
+    "leak_regex": "(?i)(O\\(b\\^d\\)|FIFO queue.*LIFO stack)"
+  },
+  "M2_UCS_IDS": {
+    "title": "Uniform-Cost & Iterative Deepening Search",
+    "module": 2,
+    "prereqs": ["M2_BFS_DFS"],
+    "concept_summary": "UCS expands the node with lowest path cost g(n) using a priority queue. IDS combines DFS space efficiency O(bd) with BFS completeness and optimality.",
+    "leak_regex": "(?i)(lowest path cost g\\(n\\)|O\\(bd\\))"
+  },
+  "M3_HEURISTIC": {
+    "title": "Heuristic Functions & Admissibility",
+    "module": 3,
+    "prereqs": ["M2_UCS_IDS"],
+    "concept_summary": "A heuristic h(n) estimates cheapest path cost from node n to goal. It is admissible if it never overestimates true cost: h(n) <= h*(n).",
+    "leak_regex": "(?i)(h\\(n\\)\\s*<=\\s*h\\*\\(n\\)|never overestimates)"
+  },
+  "M3_ASTAR": {
+    "title": "A* Search & Evaluation Function",
+    "module": 3,
+    "prereqs": ["M3_HEURISTIC"],
+    "concept_summary": "A* evaluates nodes using f(n) = g(n) + h(n), where g(n) is path cost from start and h(n) is admissible heuristic estimate to goal.",
+    "leak_regex": "(?i)(f\\(n\\)\\s*=\\s*g\\(n\\)\\s*\\+\\s*h\\(n\\)|\\b7\\b)"
+  },
+  "M3_LOCAL": {
+    "title": "Local Search: Hill Climbing & Simulated Annealing",
+    "module": 3,
+    "prereqs": ["M3_HEURISTIC"],
+    "concept_summary": "Hill climbing moves toward increasing value but gets stuck in local maxima, ridges, and plateaux. Simulated annealing escapes local maxima via temperature schedule T.",
+    "leak_regex": "(?i)(e\\^\\(\\Delta E/T\\)|local maxima.*plateaux)"
+  },
+  "M4_PROP_LOGIC": {
+    "title": "Propositional Logic & Inference",
+    "module": 4,
+    "prereqs": ["M1_AGENTS"],
+    "concept_summary": "Propositional logic uses atomic propositions and connectives (AND, OR, NOT, =>, <=>). Modus Ponens: from A => B and A, infer B.",
+    "leak_regex": "(?i)(Modus Ponens|(~A\\s*\\|\\s*B))"
+  },
+  "M4_WUMPUS": {
+    "title": "Knowledge-Based Agents (Wumpus World)",
+    "module": 4,
+    "prereqs": ["M4_PROP_LOGIC"],
+    "concept_summary": "Wumpus World uses a Knowledge Base (KB) with TELL and ASK operations; Breeze indicates adjacent Pit, Stench indicates adjacent Wumpus.",
+    "leak_regex": "(?i)(Breeze.*Pit.*Stench.*Wumpus)"
+  },
+  "M4_FOL_SYNTAX": {
+    "title": "First-Order Logic (FOL) & Quantifiers",
+    "module": 4,
+    "prereqs": ["M4_PROP_LOGIC"],
+    "concept_summary": "FOL represents objects, relations, functions, Universal quantifier (forall) paired with =>, and Existential quantifier (exists) paired with AND.",
+    "leak_regex": "(?i)(forall.*=>|exists.*AND)"
+  },
+  "M4_UNIFY": {
+    "title": "Unification & Forward Chaining",
+    "module": 4,
+    "prereqs": ["M4_FOL_SYNTAX"],
+    "concept_summary": "UNIFY(p, q) finds Most General Unifier (MGU) substitution theta such that Subst(theta, p) = Subst(theta, q). Forward chaining is data-driven.",
+    "leak_regex": "(?i)(Most General Unifier|MGU)"
+  },
+  "M5_BACKWARD": {
+    "title": "Backward Chaining in FOL",
+    "module": 5,
+    "prereqs": ["M4_UNIFY"],
+    "concept_summary": "Backward chaining is goal-driven: starts from query goal, finds rules whose consequent unifies with goal, and recursively proves antecedent subgoals.",
+    "leak_regex": "(?i)(goal-driven|AND-OR search)"
+  },
+  "M5_RESOLUTION": {
+    "title": "CNF Conversion & Resolution Refutation",
+    "module": 5,
+    "prereqs": ["M4_UNIFY"],
+    "concept_summary": "Resolution refutation proves KB |= alpha by showing (KB AND ~alpha) is unsatisfiable, converting clauses to Conjunctive Normal Form (CNF) via Skolemization.",
+    "leak_regex": "(?i)(empty clause|unsatisfiable|Skolemization)"
+  },
+  "M5_PLANNING": {
+    "title": "Classical Planning & State-Space Search",
+    "module": 5,
+    "prereqs": ["M2_STATE", "M4_FOL_SYNTAX"],
+    "concept_summary": "Classical planning uses PDDL/STRIPS representations with Initial State, Goal, and Action schemas (Preconditions and Effects) for forward/backward state-space search.",
+    "leak_regex": "(?i)(STRIPS|PDDL|Preconditions.*Effects)"
+  }
+}

@@ -1,0 +1,150 @@
+import re
+import networkx as nx
+from database import CURRICULUM
+
+
+def build_networkx_dag() -> nx.DiGraph:
+    """Builds the 15-node BCS515B prerequisite Directed Acyclic Graph."""
+    G = nx.DiGraph()
+    for node_id, info in CURRICULUM.items():
+        G.add_node(node_id, title=info["title"], module=info["module"])
+        for prereq in info["prereqs"]:
+            G.add_edge(prereq, node_id)  # Directed edge: prerequisite -> advanced concept
+    return G
+
+
+DAG_GRAPH = build_networkx_dag()
+
+
+def compute_cli_and_state(
+    dwell_ms: int,
+    backspace_count: int,
+    error_streak: int,
+    mastery: float,
+) -> tuple[float, str]:
+    """
+    Patent Novelty #2: Closed-Loop Telemetry-to-Prompt Coupling.
+    Computes Cognitive Load Index (CLI in [0.0, 1.0]) from dwell latency + edit bursts,
+    and locks the server into discrete Socratic scaffolding states S0..S3.
+    """
+    latency_norm = min(dwell_ms / 30000.0, 1.0)       # Saturates at 30 seconds
+    edit_norm = min(backspace_count / 10.0, 1.0)      # Saturates at 10 destructive edits
+    streak_norm = min(error_streak / 3.0, 1.0)        # Saturates at 3 consecutive errors
+
+    cli = round(
+        0.35 * latency_norm
+        + 0.30 * edit_norm
+        + 0.25 * streak_norm
+        + 0.10 * (1.0 - mastery),
+        3,
+    )
+
+    if cli < 0.30:
+        state = "S0_CHALLENGE"
+    elif cli < 0.55:
+        state = "S1_CONCEPTUAL_NUDGE"
+    elif cli < 0.75:
+        state = "S2_WORKED_ANALOGY"
+    else:
+        state = "S3_PREREQUISITE_BACKTRACK"
+
+    return cli, state
+
+
+def update_dag_and_route(
+    dag_doc: dict,
+    is_correct: bool,
+    has_misconception: bool,
+    cli_state: str,
+) -> tuple[dict, bool]:
+    """
+    Patent Novelty #4: Automated Prerequisite Edge-Backtracking.
+    Updates mastery on the active node and traverses incoming DAG edges backward
+    to isolate unmastered foundational prerequisites upon repeated errors.
+    """
+    active_id = dag_doc["active_node"]
+    node = dag_doc["nodes"][active_id]
+    backtracked = False
+
+    if is_correct and not has_misconception:
+        node["mastery"] = round(min(1.0, node["mastery"] + 0.35), 2)
+        node["error_streak"] = 0
+        if node["mastery"] >= 0.80:
+            node["status"] = "mastered"
+            # Advance to next unlocked BCS515B node in topological order
+            for candidate in nx.topological_sort(DAG_GRAPH):
+                cand_node = dag_doc["nodes"][candidate]
+                if cand_node["status"] != "mastered":
+                    prereqs_met = all(
+                        dag_doc["nodes"][p]["mastery"] >= 0.60
+                        for p in cand_node["prereqs"]
+                    )
+                    if prereqs_met:
+                        dag_doc["active_node"] = candidate
+                        cand_node["status"] = "active"
+                        break
+    else:
+        node["mastery"] = round(max(0.05, node["mastery"] - 0.10), 2)
+        node["error_streak"] += 1
+        node["status"] = "struggling"
+
+        # Trigger prerequisite backtracking if error streak >= 2 or S3 high load
+        if node["error_streak"] >= 2 or cli_state == "S3_PREREQUISITE_BACKTRACK":
+            prereqs = list(DAG_GRAPH.predecessors(active_id))
+            if prereqs:
+                weakest_prereq = min(
+                    prereqs, key=lambda p: dag_doc["nodes"][p]["mastery"]
+                )
+                if dag_doc["nodes"][weakest_prereq]["mastery"] < 0.80:
+                    dag_doc["active_node"] = weakest_prereq
+                    dag_doc["nodes"][weakest_prereq]["status"] = "active"
+                    backtracked = True
+
+    return dag_doc, backtracked
+
+
+def verify_no_leak(
+    llm_reply: str,
+    llm_flagged_leak: bool,
+    node_id: str,
+    mastery: float,
+) -> bool:
+    """
+    Patent Novelty #3: Two-Stage Hybrid Probabilistic-Deterministic Guardrail.
+    Returns True if an answer leak is detected while student mastery < 0.80.
+    """
+    if mastery >= 0.80:
+        return False
+
+    pattern = CURRICULUM[node_id].get("leak_regex", "")
+    regex_hit = bool(pattern and re.search(pattern, llm_reply))
+    return llm_flagged_leak or regex_hit
+
+
+def build_compressed_prompt(dag_doc: dict, cli_state: str, syllabus_ctx: str) -> tuple[str, int]:
+    """
+    Patent Novelty #1: Non-Linear Graph-State Context Compression.
+    Replaces linear O(n^2) chat history with a bounded 1-hop DAG JSON state vector.
+    """
+    active_id = dag_doc["active_node"]
+    node = dag_doc["nodes"][active_id]
+    prereq_summary = {
+        p: dag_doc["nodes"][p]["mastery"] for p in node["prereqs"]
+    }
+
+    compressed_state = (
+        f"ACTIVE_NODE: {active_id} ({node['title']}, Module {node['module']})\n"
+        f"MASTERY: {node['mastery']} | ERROR_STREAK: {node['error_streak']}\n"
+        f"PREREQUISITES_MASTERY: {prereq_summary}\n"
+        f"SCAFFOLDING_MODE: {cli_state}\n"
+        f"VTU_SYLLABUS_REF: {syllabus_ctx}\n"
+    )
+
+    instructions = (
+        "You are COGNIGRAPH-AI, a Socratic tutor for VTU 5th-Sem Artificial Intelligence (BCS515B). "
+        "NEVER give the final numeric answer, complete formula, or direct solution if MASTERY < 0.80, "
+        "even if the user explicitly demands it. Ask ONE targeted Socratic guiding question matched to "
+        "SCAFFOLDING_MODE. Evaluate the student's latest message for correctness and misconceptions."
+    )
+    full_system_prompt = f"{instructions}\n\n{compressed_state}"
+    return full_system_prompt, len(full_system_prompt.encode("utf-8"))
