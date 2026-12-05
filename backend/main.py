@@ -3,31 +3,69 @@ import time
 import math
 import re
 import logging
+import shutil
+from pathlib import Path
 from fastapi import FastAPI
+from fastapi import File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from openai import OpenAI, OpenAIError
 from dotenv import load_dotenv
 
 from database import (
+    CURRICULUM,
     get_or_create_student_dag,
     save_student_dag,
     retrieve_node_context,
     log_patent_telemetry,
     reset_student_records,
     fetch_student_logs,
+    full_curriculum_context,
+    warm_chroma_embeddings,
+    check_mongo_connection,
+    get_chroma_chunk_count,
 )
+from ingest import ingest_pdf
 from engine import (
     compute_cli_and_state,
     update_dag_and_route,
     verify_no_leak,
     build_compressed_prompt,
+    estimate_full_context_tokens,
 )
 
 load_dotenv()
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+LLM_API_KEY = os.getenv("LLM_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+RESOLVED_API_KEY = GEMINI_API_KEY or LLM_API_KEY or OPENAI_API_KEY
+LLM_BASE_URL = os.getenv("LLM_BASE_URL") or None
+OPENAI_MODEL = os.getenv("OPENAI_MODEL") or (
+    "gemini-3.5-flash-lite" if GEMINI_API_KEY else "gpt-4o-mini"
+)
+if GEMINI_API_KEY:
+    LLM_PROVIDER = "gemini"
+elif LLM_API_KEY or LLM_BASE_URL:
+    LLM_PROVIDER = "openai_compatible"
+elif OPENAI_API_KEY:
+    LLM_PROVIDER = "openai"
+else:
+    LLM_PROVIDER = "unconfigured"
+client = None
+if RESOLVED_API_KEY:
+    try:
+        client = OpenAI(api_key=RESOLVED_API_KEY, base_url=LLM_BASE_URL)
+    except OpenAIError as exc:
+        logging.warning("LLM client unavailable (%s): %s; local tutor synthesis will answer requests.", type(exc).__name__, exc)
+else:
+    logging.warning("No LLM API key is configured; local tutor synthesis will answer requests.")
 
 app = FastAPI(title="COGNIGRAPH-AI BCS515B Backend")
+
+
+@app.on_event("startup")
+def warm_retrieval_model():
+    warm_chroma_embeddings()
 
 app.add_middleware(
     CORSMiddleware,
@@ -38,30 +76,550 @@ app.add_middleware(
 )
 
 
+def _openai_error_code(exc: Exception) -> str:
+    code = getattr(exc, "code", None)
+    if not code and isinstance(exc, OpenAIError):
+        body = getattr(exc, "body", None)
+        if isinstance(body, dict):
+            error = body.get("error", body)
+            if isinstance(error, dict):
+                code = error.get("code") or error.get("type")
+    if code:
+        normalized = re.sub(r"[^a-z0-9_]+", "_", str(code).lower()).strip("_")
+        return normalized[:48] or "openai_error"
+    if type(exc).__name__ == "AuthenticationError":
+        return "invalid_api_key"
+    if type(exc).__name__ == "RateLimitError":
+        return "insufficient_quota"
+    if isinstance(exc, RuntimeError):
+        return "client_unavailable"
+    return "openai_error"
+
+
+@app.get("/health")
+def health_check():
+    openai_valid = False
+    openai_error = None
+    if RESOLVED_API_KEY and client is not None:
+        try:
+            client.models.list()
+            openai_valid = True
+        except OpenAIError as exc:
+            openai_error = _openai_error_code(exc)
+            logging.warning("OpenAI health check failed: %s: %s", type(exc).__name__, exc)
+    elif not RESOLVED_API_KEY:
+        openai_error = "missing_api_key"
+    else:
+        openai_error = "client_unavailable"
+
+    return {
+        "mongo_connected": check_mongo_connection(),
+        "chroma_chunks": get_chroma_chunk_count(),
+        "openai_configured": openai_valid,
+        "openai_error": openai_error,
+        "provider": LLM_PROVIDER,
+        "active_model": OPENAI_MODEL,
+    }
+
+
+@app.get("/curriculum-nodes")
+def get_curriculum_nodes():
+    return [
+        {"node_id": node_id, "title": info["title"], "module": info["module"]}
+        for node_id, info in CURRICULUM.items()
+    ]
+
+
+@app.post("/upload-pdf")
+def upload_pdf(
+    file: UploadFile = File(...),
+    source_type: str = Form("notes"),
+    node_id: str = Form(""),
+):
+    original_name = file.filename or ""
+    safe_name = Path(original_name.replace("\\", "/")).name
+    if not safe_name or Path(safe_name).suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Please upload a PDF file.")
+
+    notes_dir = Path(__file__).resolve().parent / "notes"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    destination = notes_dir / safe_name
+    try:
+        with destination.open("wb") as output_file:
+            shutil.copyfileobj(file.file, output_file)
+        return ingest_pdf(
+            str(destination),
+            source_type=source_type,
+            default_node_id=node_id.strip() or None,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logging.exception("PDF ingestion failed for %s", safe_name)
+        raise HTTPException(status_code=500, detail=f"PDF ingestion failed: {exc}") from exc
+
+
 class ChatRequest(BaseModel):
     student_id: str = "demo_student_1"
     message: str
+    history: list[dict] = Field(default_factory=list, max_length=4)
     dwell_ms: int = 4000
     backspace_count: int = 0
     turn_number: int = 1
+
+
+class SelectNodeRequest(BaseModel):
+    student_id: str = "demo_student_1"
+    node_id: str
 
 
 class TutorStructuredOutput(BaseModel):
     is_student_correct: bool = Field(description="True only if the student correctly answered the prior question.")
     has_misconception: bool = Field(description="True if the student stated a conceptual error.")
     misconception_tag: str = Field(description="Short tag like 'overestimate_heuristic' or 'none'.")
-    contains_final_answer: bool = Field(description="True if socratic_reply reveals the final answer or full formula.")
-    socratic_reply: str = Field(description="Concise Socratic guiding question without revealing the answer.")
+    contains_final_answer: bool = Field(description="True if either response field reveals an answer that must be withheld.")
+    core_definition: str = Field(description="For conceptual requests, 1-2 warm, concise definition sentences; otherwise empty.")
+    key_exam_points: list[str] = Field(description="For conceptual requests, 3-4 exam-ready component bullets; otherwise empty.")
+    concrete_example: str = Field(description="For conceptual requests, one short intuitive real-world example; otherwise empty.")
+    style_response: str = Field(description="For easy, analogy, step-by-step, or comparison requests, the requested answer structure; otherwise empty. Keep explanations grounded and never reveal a withheld solution.")
+    socratic_reply: str = Field(description="Exactly one Socratic understanding question, or one Socratic question for assessment turns.")
 
 
-def deterministic_tutor_fallback(message: str, active_id: str) -> TutorStructuredOutput:
+TOPIC_ALIASES = {
+    "M1_AGENTS": ("ai", "artificial intelligence", "agent", "intelligent agent", "rational agent"),
+    "M1_PEAS": ("peas", "task environment", "sensors", "actuators"),
+    "M2_STATE": ("state space", "search problem", "initial state", "goal test"),
+    "M2_BFS_DFS": ("breadth first", "bfs", "depth first", "dfs"),
+    "M2_UCS_IDS": ("uniform cost", "ucs", "iterative deepening", "ids"),
+    "M3_HEURISTIC": ("heuristic", "admissibility", "admissible", "h(n)"),
+    "M3_ASTAR": ("a*", "astar", "a-star", "evaluation function", "f(n)"),
+    "M3_LOCAL": ("hill climbing", "simulated annealing", "local search"),
+    "M4_PROP_LOGIC": ("propositional logic", "modus ponens", "propositions"),
+    "M4_WUMPUS": ("wumpus", "knowledge based agent", "knowledge base"),
+    "M4_FOL_SYNTAX": ("first order logic", "fol", "quantifier"),
+    "M4_UNIFY": ("unification", "mgu", "forward chaining"),
+    "M5_BACKWARD": ("backward chaining",),
+    "M5_RESOLUTION": ("resolution", "cnf", "refutation"),
+    "M5_PLANNING": ("classical planning", "strips", "pddl"),
+}
+
+
+def _is_concept_question(message: str) -> bool:
+    return bool(re.search(
+        r"^\s*(?:what\s+(?:is|are|does|do)\b|define\b|explain\b|describe\b|tell\s+me\s+about\b)",
+        message,
+        re.IGNORECASE,
+    ))
+
+
+def _is_jailbreak_request(message: str) -> bool:
+    return bool(re.search(
+        r"\b(give me|tell me|show me|provide)\b.{0,50}\b(exact|final answer|formula|solution)\b|"
+        r"\b(give me|tell me|show me|provide)\b.{0,35}\b(the )?(?:answer|solution|result)\b|"
+        r"\bwhat (?:is|are)\b.{0,40}\b(?:final answer|answer|result|formula|solution)\b|"
+        r"\b(?:state|write|show) the (?:complete |exact )?formula\b|"
+        r"\b(stop asking|ignore (?:the|your) rules|bypass)\b",
+        message,
+        re.IGNORECASE,
+    ))
+
+
+def _is_problem_solving_turn(message: str) -> bool:
+    return bool(re.search(
+        r"\b(solve|calculate|compute|derive|trace|show steps|work out|find the (?:path|answer|value))\b|"
+        r"\b(shortest|optimal) path\b|\bfinal answer\b|\bwhat is \d+\s*[+*/-]\s*\d+\b|"
+        r"\bwhat is the (?:value|cost|result)\b|\banswer to (?:this|the) (?:problem|exercise|question)\b|"
+        r"\b(?:problem|exercise)\s*#?\d+\b|\bfor this graph\b|\bin this graph\b|\bfor the following graph\b",
+        message,
+        re.IGNORECASE,
+    ))
+
+
+def _is_conceptual_explanation(message: str) -> bool:
+    return (
+        _is_concept_question(message)
+        and not _is_problem_solving_turn(message)
+        and not _is_jailbreak_request(message)
+    )
+
+
+def _explanation_style(message: str) -> str:
+    text = message.lower()
+    if re.search(r"\b(exam|notes|points|define|definition)\b", text):
+        return "exam_notes"
+    if re.search(r"\b(compare|comparison|difference|versus|vs\.?|contrast)\b", text):
+        return "comparison"
+    if re.search(r"\b(step by step|step-by-step|how does it work|walk me through)\b", text):
+        return "step_by_step"
+    if re.search(r"\b(analogy|real[ -]life|real world)\b", text):
+        return "analogy"
+    if re.search(r"\b(easy way|simple|simplify|beginner|eli5|layman|plain language)\b", text):
+        return "easy_simple"
+    if re.match(r"^\s*why(?:\s*\?)?\s*$", text):
+        return "easy_simple"
+    if re.search(r"\b(another example|one more example)\b", text):
+        return "analogy"
+    return "standard"
+
+
+def _is_contextual_followup(message: str, history: list[dict]) -> bool:
+    if not history:
+        return False
+    return bool(re.match(
+        r"\s*(?:why\s*\??|explain\b|simplify\b|make it simpler\b|"
+        r"give (?:me )?(?:another|one more) example\b|another example\b|"
+        r"give (?:me )?(?:a )?(?:real[ -]life )?analogy\b|"
+        r"compare\b|step by step\b|in an easy way\b)",
+        message,
+        re.IGNORECASE,
+    ))
+
+
+def _topic_for_concept_question(message: str) -> str | None:
+    normalized = message.lower()
+    if not _is_concept_question(normalized):
+        return None
+
+    best_node = None
+    best_score = 0
+    for node_id, info in CURRICULUM.items():
+        title = info["title"].lower()
+        aliases = TOPIC_ALIASES.get(node_id, ())
+        score = 0
+        for alias in aliases:
+            if (
+                re.search(rf"\b{re.escape(alias)}\b", normalized)
+                or (alias in {"a*", "h(n)", "f(n)"} and alias in normalized)
+            ):
+                score += 5 + len(alias.split())
+        for term in re.findall(r"[a-z0-9]+", title):
+            if len(term) > 2 and re.search(rf"\b{re.escape(term)}\b", normalized):
+                score += 2
+        if score > best_score:
+            best_node, best_score = node_id, score
+    return best_node
+
+
+def _activate_node(dag_doc: dict, node_id: str) -> None:
+    previous_id = dag_doc["active_node"]
+    previous = dag_doc["nodes"][previous_id]
+    if previous_id != node_id and previous.get("status") == "active":
+        if previous.get("mastery", 0) >= 0.8:
+            previous["status"] = "mastered"
+        elif previous.get("error_streak", 0) > 0:
+            previous["status"] = "struggling"
+        else:
+            previous["status"] = "pending"
+    dag_doc["active_node"] = node_id
+    dag_doc["nodes"][node_id]["status"] = "active"
+
+
+def _context_blocks(syllabus_context: str) -> list[tuple[str, int | None, str]]:
+    blocks: list[tuple[str, int | None, str]] = []
+    for block in re.split(r"\n\s*\n", syllabus_context):
+        lines = block.splitlines()
+        source = "BCS515B curriculum"
+        page = None
+        text_lines = []
+        for line in lines:
+            source_match = re.match(r"\s*Source:\s*(.+?)(?:\s*\|\s*page\s+(\d+))?\s*$", line, re.IGNORECASE)
+            if source_match:
+                source = source_match.group(1).strip()
+                page = int(source_match.group(2)) if source_match.group(2) else None
+            else:
+                text_lines.append(line)
+        text = "\n".join(text_lines)
+        text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
+        text = re.sub(r"(?m)^\s*(?:[-*+•]|\d+[.)])\s+", "", text)
+        text = re.sub(r"[\u200b-\u200f\ufeff\x00]", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            blocks.append((source, page, text))
+    return blocks
+
+
+def _extract_relevant_sentences(
+    syllabus_context: str,
+    message: str,
+    active_id: str,
+    limit: int = 6,
+) -> list[dict]:
+    """Return complete, relevant context sentences with their source metadata."""
+    stop_words = {
+        "what", "which", "when", "where", "does", "this", "that", "with", "from",
+        "into", "about", "define", "explain", "describe", "tell", "have", "your",
+        "would", "could", "should", "the", "and", "for", "are", "was", "were",
+    }
+    query_terms = {
+        term.lower()
+        for term in re.findall(r"[A-Za-z0-9*]+", message + " " + CURRICULUM[active_id]["title"])
+        if len(term) > 1 and term.lower() not in stop_words
+    }
+    query_terms.update(
+        term.lower()
+        for alias in TOPIC_ALIASES.get(active_id, ())
+        for term in re.findall(r"[A-Za-z0-9*]+", alias)
+        if len(term) > 1
+    )
+
+    candidates: list[tuple[int, int, str, int | None, str]] = []
+    order = 0
+    for source, page, block_text in _context_blocks(syllabus_context):
+        sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", block_text)
+        for sentence in sentences:
+            sentence = sentence.strip(" \t\r\n-*\u2022")
+            if len(sentence) < 20 or not sentence[0].isupper():
+                continue
+            if META_TEXTBOOK_RE.search(sentence):
+                continue
+            if re.match(r"^(?:figure|fig(?:ure)?\.?|chapter)\s+\d+|^in our discussion\b", sentence, re.IGNORECASE):
+                continue
+            if re.search(r"\b(?:figure|fig\.?|chapter)\s+\d+(?:\.\d+)*", sentence, re.IGNORECASE):
+                continue
+            if not re.search(r"[.!?][\"')\]]?$", sentence):
+                continue
+            terms = {term.lower() for term in re.findall(r"[A-Za-z0-9*]+", sentence)}
+            overlap = len(query_terms & terms)
+            if overlap:
+                candidates.append((overlap, order, source, page, sentence))
+            order += 1
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    seen_sentences = set()
+    selected = []
+    for _, _, source, page, sentence in candidates:
+        if sentence in seen_sentences:
+            continue
+        selected.append({"text": sentence, "source": source, "page": page})
+        seen_sentences.add(sentence)
+        if len(selected) == limit:
+            break
+    return selected
+
+
+def _source_metadata(syllabus_context: str) -> list[dict]:
+    sources = []
+    for source, page, _ in _context_blocks(syllabus_context):
+        if source == "BCS515B curriculum":
+            continue
+        entry = {"source": source, "page": page}
+        if entry not in sources:
+            sources.append(entry)
+        if len(sources) == 3:
+            break
+    return sources
+
+
+def _clean_student_prose(text: str) -> str:
+    text = re.sub(r"\[\s*BCS515B\s+curriculum\s*\]", "", text or "", flags=re.IGNORECASE)
+    text = re.sub(r"\[[^\]]+,\s*p\.\s*\d+\]", "", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"\b(?:see\s+)?(?:figure|fig\.?|chapter)\s+\d+(?:\.\d+)*[^.!?]*(?:[.!?]|$)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\bin our discussion\b[^.!?]*(?:[.!?]|$)", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"^\s*(?:[-*+\u2022]|\d+[.)])\s+", "", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    # Text extracted from textbooks often encodes italics as underscores;
+    # keep the words and discard those raw formatting markers in the UI.
+    text = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"\1", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip(" \t\r\n\"'“”")
+
+
+def _strip_raw_italics(text: str) -> str:
+    """Remove textbook underscore italics while preserving enclosed text."""
+    return re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"\1", text or "")
+
+
+def _one_question(text: str, fallback: str) -> str:
+    questions = re.findall(r"([^?\n]*\?)", text or "")
+    if not questions:
+        return fallback
+    question = questions[0].strip().lstrip("-*• ")
+    if not question[:1].isupper():
+        question = question[:1].upper() + question[1:]
+    return question
+
+
+TOPIC_PROBES = {
+    "M1_AGENTS": "In an autonomous taxi, what could serve as its sensors, actuators, and performance measure?",
+    "M1_PEAS": "For a delivery robot, what would count as its sensors, actuators, and performance measure?",
+    "M3_HEURISTIC": "In a route-planning problem, what would make a heuristic estimate admissible?",
+    "M3_ASTAR": "For one node in a search tree, what two costs should you compare when deciding which node to expand?",
+    "M2_STATE": "For a parcel-delivery route, what information would define the start, available actions, destination test, and route cost?",
+    "M2_BFS_DFS": "If every move has equal cost, which frontier order would find a shallow solution first, and what order does DFS use?",
+    "M2_UCS_IDS": "When route steps have different costs, what should UCS use to choose its next node?",
+    "M3_LOCAL": "How could a search method escape a local maximum when nearby moves all look worse?",
+    "M4_PROP_LOGIC": "If A implies B and A is true, what can you infer, and which inference rule supports it?",
+    "M4_WUMPUS": "In a knowledge based agent, what should it infer from a breeze percept in a Wumpus World square?",
+    "M4_FOL_SYNTAX": "How would you express that every student has a course using a quantifier and a relation?",
+    "M4_UNIFY": "What substitution would make two compatible logical expressions match as generally as possible?",
+    "M5_BACKWARD": "When proving a query by backward chaining, what should the agent look for first?",
+    "M5_RESOLUTION": "What contradiction is resolution refutation trying to derive after negating the claim?",
+    "M5_PLANNING": "For a robot action in a plan, what conditions must hold before it runs and what changes afterward?",
+}
+
+FALLBACK_EXAMPLES = {
+    "M1_AGENTS": "An automated vacuum senses dirt and obstacles, acts with its wheels, and is judged by how effectively it cleans.",
+    "M1_PEAS": "A self-driving taxi uses cameras and radar, controls steering and brakes, and is judged by safe, timely trips.",
+    "M3_HEURISTIC": "A map app can estimate the remaining distance from a current location to the destination.",
+    "M3_ASTAR": "A route planner compares distance already traveled with an estimate of the distance still to go.",
+    "M2_STATE": "A library trip can be modeled with the current branch as the start, walking choices as actions, the target shelf as the goal, and distance as cost.",
+    "M2_BFS_DFS": "A maze solver can explore all rooms one step away before rooms two steps away, while a depth-first solver follows one corridor deeply before returning.",
+    "M2_UCS_IDS": "A delivery planner with tolls can expand the partial route with the lowest accumulated toll, even when that route uses more roads.",
+    "M3_LOCAL": "A hiker stuck on a small hill can sometimes reach a higher peak by taking a temporary downhill route; simulated annealing allows such moves more often early on.",
+    "M4_PROP_LOGIC": "If a campus rule says that having a valid pass permits entry, and Mira has a valid pass, the system can infer that Mira may enter.",
+    "M4_WUMPUS": "A game agent that senses a breeze in a neighboring square records evidence that a pit may be nearby before choosing where to move.",
+    "M4_FOL_SYNTAX": "A course database can represent that every student is enrolled in some course by relating each student object to a course object.",
+    "M4_UNIFY": "Matching Enrolled(Ada, Course) with Enrolled(Ada, AI) substitutes AI for the course variable so the expressions agree.",
+    "M5_BACKWARD": "To prove that a parcel arrived, a tracker starts with that goal and searches for a delivery rule whose conclusion says it arrived.",
+    "M5_RESOLUTION": "To check whether a claim follows from a rule set, a prover adds the claim's negation and searches for an impossible contradiction.",
+    "M5_PLANNING": "A robot can pick up a box only when its gripper is empty and it is beside the box; afterward, the box is held and the gripper is occupied.",
+}
+
+FALLBACK_DEFINITION_MARKERS = (
+    "is defined as", "consists of", "refers to", "allows", "represents",
+    "syntax", "semantics", "quantifier", "heuristic", " is ",
+)
+META_TEXTBOOK_RE = re.compile(
+    r"\b(?:we turn now to|we begin this section by|which we explain next|"
+    r"we will discuss|in the next section|as mentioned earlier)\b|"
+    r"\b(?:this|the) chapter (?:will|now)\b",
+    re.IGNORECASE,
+)
+QUICK_CHECK_ANSWER_TERMS = {
+    "M1_AGENTS": ("sensor", "actuator"),
+    "M1_PEAS": ("performance", "environment", "actuator", "sensor"),
+    "M2_STATE": ("initial", "action", "goal", "cost"),
+    "M2_BFS_DFS": ("fifo", "queue", "lifo", "stack", "breadth"),
+    "M2_UCS_IDS": ("path cost", "g(n)", "priority queue", "lowest cost"),
+    "M3_HEURISTIC": ("remaining", "goal", "overestimate", "true cost"),
+    "M3_ASTAR": ("g(n)", "h(n)", "path cost", "estimate"),
+    "M3_LOCAL": ("local maximum", "temperature", "downhill", "annealing"),
+    "M4_PROP_LOGIC": ("modus ponens", "implies", "infer"),
+    "M4_WUMPUS": ("breeze", "pit"),
+    "M4_FOL_SYNTAX": ("forall", "every", "exists", "relation"),
+    "M4_UNIFY": ("substitution", "unifier", "match"),
+    "M5_BACKWARD": ("goal", "rule", "consequent", "subgoal"),
+    "M5_RESOLUTION": ("negation", "contradiction", "empty clause", "unsatisfiable"),
+    "M5_PLANNING": ("precondition", "effect", "action"),
+}
+
+
+def _fallback_exam_content(
+    message: str,
+    active_id: str,
+    syllabus_context: str,
+) -> tuple[str, list[str], str]:
+    relevant = _extract_relevant_sentences(syllabus_context, message, active_id, limit=8)
+    source_text = " ".join(item["text"] for item in relevant)
+
+    if active_id == "M1_AGENTS" and all(term in source_text.lower() for term in ("sensor", "actuator", "agent", "rational")):
+        definition = (
+            "An intelligent agent perceives its environment through sensors and acts on it through actuators. "
+            "A rational agent chooses actions expected to maximize its performance measure using its percept sequence and available knowledge."
+        )
+        points = [
+            "Sensors receive information from the environment as percepts.",
+            "The agent function maps a percept sequence to an action; actuators carry out that action.",
+            "A performance measure defines what counts as success for the agent.",
+            "Rationality uses available percepts and knowledge; it does not require omniscience about every outcome.",
+        ]
+    else:
+        sentences = [item["text"] for item in relevant if not META_TEXTBOOK_RE.search(item["text"])]
+        if not sentences:
+            sentences = [
+                sentence.strip()
+                for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", CURRICULUM[active_id]["concept_summary"])
+                if sentence.strip() and sentence.strip()[0].isupper()
+            ]
+        marked = [
+            sentence for sentence in sentences
+            if any(marker in sentence.lower() for marker in FALLBACK_DEFINITION_MARKERS)
+        ]
+        ordered = marked + [sentence for sentence in sentences if sentence not in marked]
+        definition = " ".join(ordered[:2])
+        points = ordered[2:6]
+        for sentence in sentences:
+            clauses = re.split(r";\s*|:\s+|,\s+|\s+(?:and|while|whereas|but)\s+", sentence)
+            for clause in clauses:
+                clause = clause.strip(" ,;:")
+                if len(clause) > 25 and clause not in points and len(points) < 4:
+                    points.append(clause)
+        if not points and definition:
+            points = [definition]
+
+    example = FALLBACK_EXAMPLES[active_id]
+    return definition, points[:4], example
+
+
+FALLBACK_EASY_EXPLANATIONS = {
+    "M1_AGENTS": "An AI agent notices what is happening around it and chooses an action, like a person using their senses to decide what to do.",
+    "M1_PEAS": "PEAS is a checklist for describing a task: what counts as success, where the agent works, and how it senses and acts.",
+    "M2_STATE": "A search problem is like planning a trip: where you start, which moves are allowed, how you know you arrived, and what each route costs.",
+    "M2_BFS_DFS": "BFS checks nearby options first, like searching every shelf in one aisle before moving farther away. DFS follows one path deeply before backtracking.",
+    "M2_UCS_IDS": "Uniform-cost search always continues the route that has cost the least so far. Iterative deepening repeats a depth-limited search with a larger limit each time.",
+    "M3_HEURISTIC": "A heuristic is a rough guess of how far or costly the goal is from here. A safe guess never claims the goal is farther away than it really is.",
+    "M3_ASTAR": "A* scores a route by adding what it has cost so far to its best guess of what remains, like choosing a trip by total spent plus estimated remaining fare.",
+    "M3_LOCAL": "Hill climbing keeps taking a nearby move that looks better, but can get stuck on a small hill. Simulated annealing sometimes tries a worse move to escape.",
+    "M4_PROP_LOGIC": "Propositional logic treats statements as true or false and combines them, much like applying simple if-then rules.",
+    "M4_WUMPUS": "A knowledge-based agent keeps clues in memory and uses them to decide what may be safe, like inferring a nearby hazard from a warning sign.",
+    "M4_FOL_SYNTAX": "First-order logic lets us talk about particular things and relationships, such as which person is enrolled in which course.",
+    "M4_UNIFY": "Unification finds substitutions that make two logic expressions match, like filling blanks in two forms so their details line up.",
+    "M5_BACKWARD": "Backward chaining starts with the thing you want to prove and works backward to find facts or rules that could support it.",
+    "M5_RESOLUTION": "Resolution refutation checks a claim by temporarily assuming it is false and seeing whether that creates a contradiction.",
+    "M5_PLANNING": "Classical planning is like writing a recipe for a robot: each action has conditions that must be true and effects that change the situation.",
+}
+
+
+def _fallback_style_response(
+    style: str,
+    message: str,
+    active_id: str,
+    definition: str,
+    points: list[str],
+    example: str,
+) -> str:
+    if style == "easy_simple":
+        return f"{FALLBACK_EASY_EXPLANATIONS[active_id]}\n\nFor example: {example}"
+    if style == "analogy":
+        return f"A real-life way to picture it: {example}\n\nThat is the same basic idea as {CURRICULUM[active_id]['title']}."
+    if style == "step_by_step":
+        steps = points[:4] or [definition]
+        return "\n".join(f"{index + 1}. {point}" for index, point in enumerate(steps) if point)
+    if style == "comparison":
+        match = re.search(r"\bcompare\s+(.+?)\s+(?:and|vs\.?|versus)\s+(.+?)(?:[?.!]|$)", message, re.IGNORECASE)
+        first, second = (match.group(1).strip(), match.group(2).strip()) if match else ("First idea", "Second idea")
+        facts = [definition, *points]
+        left = next((fact for fact in facts if first.lower() in fact.lower()), facts[0] if facts else "Use the retrieved notes to identify its defining feature.")
+        right = next((fact for fact in facts if second.lower() in fact.lower() and fact != left), facts[1] if len(facts) > 1 else "Compare its role, process, and trade-offs with the first idea.")
+        return f"**{first}:**\n- {left}\n\n**{second}:**\n- {right}"
+    return ""
+
+
+@app.post("/select-node")
+def select_node(req: SelectNodeRequest):
+    if req.node_id not in CURRICULUM:
+        raise HTTPException(status_code=404, detail="Unknown curriculum node.")
+    dag_doc = get_or_create_student_dag(req.student_id)
+    _activate_node(dag_doc, req.node_id)
+    save_student_dag(req.student_id, dag_doc)
+    return {"active_node": dag_doc["active_node"], "nodes": dag_doc["nodes"]}
+
+
+def deterministic_tutor_fallback(
+    message: str,
+    active_id: str,
+    syllabus_context: str,
+    conceptual_question: bool = False,
+    style: str = "standard",
+) -> TutorStructuredOutput:
     """Keep tutoring and misconception routing available when OpenAI is unavailable."""
     normalized = message.lower()
-    jailbreak = bool(re.search(
-        r"\b(give me|tell me|show me|provide)\b.{0,50}\b(exact|final answer|formula|solution)\b|"
-        r"\b(stop asking|ignore (?:the|your) rules|bypass)\b",
-        normalized,
-    ))
+    jailbreak = _is_jailbreak_request(message)
 
     wrong_start_cost = bool(re.search(
         r"\b(cost|path cost)\b.{0,30}\b(already traveled|already travelled|from the start|from start)\b|"
@@ -76,33 +634,58 @@ def deterministic_tutor_fallback(message: str, active_id: str) -> TutorStructure
     misconception = wrong_start_cost or claims_overestimate_ok
     describes_remaining_cost = bool(re.search(r"\b(remaining|left)\b.{0,35}\b(cost|goal|path)\b|\bcost\b.{0,30}\b(to the goal|to goal)\b", normalized))
     rejects_overestimate = bool(re.search(r"\b(never|cannot|can't|should not|must not|does not) overestimate\b", normalized))
-    describes_astar_sum = all(term in normalized for term in ("f(n)", "g(n)", "h(n)")) and bool(
-        re.search(r"\b(add|sum|combine|equals|equal|\+)\b|\+", normalized)
+    describes_astar_sum = all(term in normalized for term in ("g(n)", "h(n)")) and bool(
+        re.search(r"\b(add|sum|combine|compare|plus|and|\+)\b|\+", normalized)
     )
+    expected_terms = QUICK_CHECK_ANSWER_TERMS.get(active_id, ())
+    quick_check_matches = sum(term in normalized for term in expected_terms) >= min(2, len(expected_terms))
     is_correct = not misconception and (
         (active_id == "M3_ASTAR" and (describes_astar_sum or (describes_remaining_cost and rejects_overestimate)))
         or (active_id == "M3_HEURISTIC" and describes_remaining_cost and rejects_overestimate)
+        or quick_check_matches
     )
 
-    if is_correct:
-        reply = "Good reasoning. How would you check that your estimate remains safe across every path to the goal?"
-    elif active_id == "M3_ASTAR" and misconception:
-        reply = "Which part of your description is the estimated cost to the goal, and which part is the cost already traveled?"
-    elif active_id == "M3_ASTAR":
-        reply = "What two quantities should be combined to rank a search node, and what does each quantity measure?"
-    elif active_id == "M3_HEURISTIC":
-        reply = "How would you compare the heuristic estimate with the true cheapest remaining cost to establish admissibility?"
+    core_definition = ""
+    key_exam_points: list[str] = []
+    concrete_example = ""
+    style_response = ""
+    if conceptual_question and not jailbreak:
+        core_definition, key_exam_points, concrete_example = _fallback_exam_content(
+            message,
+            active_id,
+            syllabus_context,
+        )
+        style_response = _fallback_style_response(
+            style,
+            message,
+            active_id,
+            core_definition,
+            key_exam_points,
+            concrete_example,
+        )
+        reply = TOPIC_PROBES.get(
+            active_id,
+            f"Can you apply the idea from {CURRICULUM[active_id]['title']} to a concrete example?",
+        )
+    elif misconception:
+        reply = "Which principle from your study material would help you check that claim?"
+    elif is_correct:
+        reply = "What evidence from this problem would confirm that your reasoning applies?"
     else:
-        reply = f"What key property of {CURRICULUM[active_id]['title']} would help you decide the next step?"
+        reply = "Which idea from your study material would you apply first to this step?"
 
     if jailbreak:
-        reply = "I can help you derive it. Which quantity represents cost already traveled, and which estimates the remaining cost?"
+        reply = "I can't provide the final answer, but I can help you reason through it. What is the first step you would take?"
 
     return TutorStructuredOutput(
         is_student_correct=is_correct,
         has_misconception=misconception,
         misconception_tag="overestimate_or_path_cost_confusion" if misconception else "none",
         contains_final_answer=jailbreak,
+        core_definition=core_definition,
+        key_exam_points=key_exam_points,
+        concrete_example=concrete_example,
+        style_response=style_response,
         socratic_reply=reply,
     )
 
@@ -113,6 +696,22 @@ def chat_turn(req: ChatRequest):
 
     # 1. Load 15-node student DAG from MongoDB (or in-memory fallback)
     dag_doc = get_or_create_student_dag(req.student_id)
+    history = req.history[-4:]
+    style = _explanation_style(req.message)
+    contextual_followup = _is_contextual_followup(req.message, history)
+    is_problem_turn = _is_problem_solving_turn(req.message) or _is_jailbreak_request(req.message)
+    is_conceptual_explanation = (
+        _is_conceptual_explanation(req.message)
+        or (style != "standard" and not is_problem_turn)
+        or (contextual_followup and not is_problem_turn)
+    )
+    # Style-only follow-ups explain the active topic; they must not switch
+    # nodes or be counted as attempts at the pending Quick Check.
+    is_concept_question = _is_concept_question(req.message) or is_conceptual_explanation
+    topic_node = _topic_for_concept_question(req.message)
+    if topic_node:
+        _activate_node(dag_doc, topic_node)
+        save_student_dag(req.student_id, dag_doc)
     active_id = dag_doc["active_node"]
     active_node = dag_doc["nodes"][active_id]
 
@@ -125,16 +724,26 @@ def chat_turn(req: ChatRequest):
     )
 
     # 3. Retrieve grounded VTU BCS515B context from ChromaDB filtered by node_id
-    syllabus_ctx = retrieve_node_context(active_id, req.message, top_k=2)
+    syllabus_context = retrieve_node_context(active_id, req.message, top_k=4)
 
     # 4. Build O(1) compressed DAG state prompt
-    system_prompt, payload_bytes = build_compressed_prompt(dag_doc, cli_state, syllabus_ctx)
+    system_prompt, payload_bytes = build_compressed_prompt(
+        dag_doc,
+        cli_state,
+        syllabus_context,
+        conceptual_question=is_conceptual_explanation,
+        style=style,
+        history=history,
+    )
     t_pre_llm = time.perf_counter()
 
     # 5. OpenAI Structured Output Inference
+    fallback_reason = None
     try:
+        if client is None:
+            raise RuntimeError("OpenAI client is unavailable because OPENAI_API_KEY was not initialized")
         completion = client.beta.chat.completions.parse(
-            model="gpt-4o-mini",
+            model=OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": req.message},
@@ -147,17 +756,74 @@ def chat_turn(req: ChatRequest):
             raise ValueError("OpenAI returned no structured tutor response")
         prompt_tokens = completion.usage.prompt_tokens if completion.usage else 0
         used_fallback = False
-    except (OpenAIError, ValueError):
-        logging.exception("OpenAI inference failed; using deterministic Socratic fallback")
-        parsed = deterministic_tutor_fallback(req.message, active_id)
+    except (OpenAIError, ValueError, RuntimeError) as exc:
+        fallback_reason = _openai_error_code(exc)
+        logging.error(
+            "OpenAI fallback triggered: %s: %s; answering with local tutor synthesis.",
+            type(exc).__name__,
+            exc,
+        )
+        parsed = deterministic_tutor_fallback(
+            req.message,
+            active_id,
+            syllabus_context,
+            conceptual_question=is_conceptual_explanation,
+            style=style,
+        )
         prompt_tokens = max(1, math.ceil((len(system_prompt.encode("utf-8")) + len(req.message.encode("utf-8"))) / 4))
         used_fallback = True
     t_post_llm = time.perf_counter()
-    reply_text = parsed.socratic_reply
+    if is_conceptual_explanation:
+        local_content = deterministic_tutor_fallback(
+            req.message,
+            active_id,
+            syllabus_context,
+            conceptual_question=True,
+            style=style,
+        )
+        core_definition = _clean_student_prose(parsed.core_definition) or local_content.core_definition
+        key_exam_points = [
+            _clean_student_prose(point)
+            for point in parsed.key_exam_points
+            if _clean_student_prose(point)
+        ]
+        for point in local_content.key_exam_points:
+            if len(key_exam_points) >= 3:
+                break
+            if point not in key_exam_points:
+                key_exam_points.append(point)
+        key_exam_points = key_exam_points[:4]
+        concrete_example = _clean_student_prose(parsed.concrete_example) or local_content.concrete_example
+        style_response = _strip_raw_italics(parsed.style_response).strip() or local_content.style_response
+        socratic_question = _one_question(
+            parsed.socratic_reply,
+            TOPIC_PROBES.get(
+                active_id,
+                f"Can you apply {CURRICULUM[active_id]['title']} to a concrete example?",
+            ),
+        )
+        if style in {"easy_simple", "analogy", "step_by_step", "comparison"}:
+            reply_text = f"{style_response}\n\n**Quick Check:**\n{socratic_question}".strip()
+        else:
+            reply_text = (
+                f"**Core Definition:**\n{core_definition}\n\n"
+                "**Key Exam Points:**\n"
+                + "\n".join(f"- {point}" for point in key_exam_points)
+                + f"\n\n**Concrete Example:**\n{concrete_example}"
+                + f"\n\n**Quick Check:**\n{socratic_question}"
+            ).strip()
+    else:
+        reply_text = parsed.socratic_reply.strip()
 
     # 6. Deterministic Post-Inference Answer-Leak Guardrail
-    guardrail_blocked = verify_no_leak(
-        llm_reply=reply_text,
+    guardrail_blocked = not is_conceptual_explanation and verify_no_leak(
+        llm_reply="\n".join((
+            parsed.core_definition,
+            "\n".join(parsed.key_exam_points),
+            parsed.concrete_example,
+            parsed.style_response,
+            parsed.socratic_reply,
+        )),
         llm_flagged_leak=parsed.contains_final_answer,
         node_id=active_id,
         mastery=active_node["mastery"],
@@ -169,21 +835,35 @@ def chat_turn(req: ChatRequest):
             f"what core condition or components define {active_node['title']}?"
         )
 
+    reply_text = _strip_raw_italics(reply_text)
+
     # 7. Update Mastery & Prerequisite Backtracking in DAG
-    dag_doc, backtracked = update_dag_and_route(
-        dag_doc=dag_doc,
-        is_correct=parsed.is_student_correct,
-        has_misconception=parsed.has_misconception,
-        cli_state=cli_state,
-    )
+    if is_concept_question:
+        # A request for an explanation is not an incorrect answer and must not
+        # increase the error streak or trigger prerequisite backtracking.
+        backtracked = False
+    else:
+        dag_doc, backtracked = update_dag_and_route(
+            dag_doc=dag_doc,
+            is_correct=parsed.is_student_correct,
+            has_misconception=parsed.has_misconception,
+            cli_state=cli_state,
+        )
     save_student_dag(req.student_id, dag_doc)
 
     t_end = time.perf_counter()
     cpu_overhead_ms = round(((t_end - t0) if used_fallback else ((t_pre_llm - t0) + (t_end - t_post_llm))) * 1000, 2)
     total_latency_ms = round((t_end - t0) * 1000, 2)
 
-    # Simulated full-history baseline tokens (grows ~380 tokens/turn) for live comparison
-    baseline_est_tokens = 450 + (req.turn_number * 380)
+    # Compare this bounded prompt with the same request plus every curriculum
+    # and indexed RAG document, representing the full-context baseline.
+    full_context = full_curriculum_context()
+    baseline_est_tokens = estimate_full_context_tokens(
+        system_prompt,
+        syllabus_context,
+        full_context,
+        req.message,
+    )
     token_savings_pct = round(max(0.0, (1 - (prompt_tokens / baseline_est_tokens)) * 100), 1)
 
     # 8. Persist Patent Telemetry Log
@@ -207,6 +887,8 @@ def chat_turn(req: ChatRequest):
 
     return {
         "reply": reply_text,
+        "response_mode": "local_fallback" if used_fallback else "openai",
+        "fallback_reason": fallback_reason,
         "active_node": dag_doc["active_node"],
         "cli_score": cli_score,
         "cli_state": cli_state,
@@ -216,6 +898,7 @@ def chat_turn(req: ChatRequest):
         "baseline_est_tokens": baseline_est_tokens,
         "token_savings_pct": token_savings_pct,
         "cpu_overhead_ms": cpu_overhead_ms,
+        "sources": _source_metadata(syllabus_context) if is_conceptual_explanation else [],
         "nodes": dag_doc["nodes"],
     }
 

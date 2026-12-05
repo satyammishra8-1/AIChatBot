@@ -9,8 +9,54 @@ import {
   BarChart3,
   PanelRightOpen,
   PanelRightClose,
+  FileUp,
 } from "lucide-react";
 import DagGraph from "./DagGraph";
+
+function renderInlineMarkdown(text, keyPrefix) {
+  return text.split(/(\*\*[^*]+\*\*)/g).map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return <strong key={`${keyPrefix}-${index}`}>{part.slice(2, -2)}</strong>;
+    }
+    return part;
+  });
+}
+
+function renderAssistantMarkdown(text) {
+  const blocks = [];
+  let bullets = [];
+  const flushBullets = () => {
+    if (!bullets.length) return;
+    blocks.push(
+      <ul key={`list-${blocks.length}`} style={{ margin: "2px 0 8px 18px", padding: 0 }}>
+        {bullets.map((item, index) => (
+          <li key={`item-${index}`} style={{ marginBottom: "3px" }}>
+            {renderInlineMarkdown(item, `bullet-${blocks.length}-${index}`)}
+          </li>
+        ))}
+      </ul>,
+    );
+    bullets = [];
+  };
+
+  (text || "").split(/\r?\n/).forEach((line, index) => {
+    const bullet = line.replace(/\u2022/g, "-").match(/^\s*[-*]\s+(.+)$/);
+    if (bullet) {
+      bullets.push(bullet[1]);
+      return;
+    }
+    flushBullets();
+    if (line.trim()) {
+      blocks.push(
+        <p key={`line-${index}`} style={{ margin: "0 0 6px", whiteSpace: "pre-line" }}>
+          {renderInlineMarkdown(line, `line-${index}`)}
+        </p>,
+      );
+    }
+  });
+  flushBullets();
+  return <div style={{ whiteSpace: "pre-line" }}>{blocks}</div>;
+}
 
 const API_BASE = "http://127.0.0.1:8000";
 const STUDENT_ID = "rohith_bcs515b";
@@ -29,6 +75,13 @@ export default function App() {
   const [activeNode, setActiveNode] = useState("M3_ASTAR");
   const [turnNumber, setTurnNumber] = useState(1);
   const [showInsights, setShowInsights] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadFile, setUploadFile] = useState(null);
+  const [uploadType, setUploadType] = useState("notes");
+  const [curriculumNodes, setCurriculumNodes] = useState([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState("");
+  const [llmStatus, setLlmStatus] = useState({ mode: "checking", model: "gpt-4o-mini", reason: null });
 
   // Telemetry sensors (dwell latency + backspace count)
   const [backspaceCount, setBackspaceCount] = useState(0);
@@ -54,6 +107,30 @@ export default function App() {
         setActiveNode(data.active_node || "M3_ASTAR");
       })
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    fetch(`${API_BASE}/health`)
+      .then((res) => {
+        if (!res.ok) throw new Error("Health check failed");
+        return res.json();
+      })
+      .then((data) => setLlmStatus({
+        mode: data.openai_configured ? "openai" : "local_fallback",
+        model: data.active_model || "OpenAI",
+        reason: data.openai_error || null,
+      }))
+      .catch(() => setLlmStatus({ mode: "local_fallback", model: "OpenAI", reason: "health_unavailable" }));
+  }, []);
+
+  useEffect(() => {
+    fetch(`${API_BASE}/curriculum-nodes`)
+      .then((res) => {
+        if (!res.ok) throw new Error("Could not load curriculum nodes.");
+        return res.json();
+      })
+      .then(setCurriculumNodes)
+      .catch(() => setUploadStatus("Could not load curriculum nodes; automatic mapping is still available."));
   }, []);
 
   // Live dwell timer while typing
@@ -86,6 +163,13 @@ export default function App() {
     const finalDwell = firstKeystrokeRef.current
       ? Date.now() - firstKeystrokeRef.current
       : 3500;
+    const history = messages
+      .slice(-4)
+      .filter((message) => message.role === "user" || message.role === "assistant")
+      .map((message) => ({
+        role: message.role,
+        content: String(message.text || "").slice(0, 600),
+      }));
 
     setMessages((prev) => [...prev, { role: "user", text: textToSend }]);
     setInput("");
@@ -98,6 +182,7 @@ export default function App() {
         body: JSON.stringify({
           student_id: STUDENT_ID,
           message: textToSend,
+          history,
           dwell_ms: finalDwell,
           backspace_count: backspaceCount,
           turn_number: turnNumber,
@@ -116,6 +201,11 @@ export default function App() {
         token_savings_pct: data.token_savings_pct,
         cpu_overhead_ms: data.cpu_overhead_ms,
       });
+      setLlmStatus({
+        mode: data.response_mode || "local_fallback",
+        model: data.response_mode === "openai" ? (llmStatus.model || "gpt-4o-mini") : "OpenAI",
+        reason: data.fallback_reason || null,
+      });
 
       setMessages((prev) => [
         ...prev,
@@ -128,6 +218,7 @@ export default function App() {
             backtracked: data.backtracked,
             guardrail_blocked: data.guardrail_blocked,
             active_node: data.active_node,
+            sources: data.sources || [],
           },
         },
       ]);
@@ -163,6 +254,60 @@ export default function App() {
         meta: null,
       },
     ]);
+  };
+
+  const handlePdfUpload = async (event) => {
+    event.preventDefault();
+    if (!uploadFile || uploading) return;
+
+    const formData = new FormData();
+    formData.append("file", uploadFile);
+    formData.append("source_type", uploadType);
+    formData.append("node_id", event.currentTarget.elements.node_id.value);
+
+    setUploading(true);
+    setUploadStatus(`Uploading ${uploadFile.name}…`);
+    try {
+      const response = await fetch(`${API_BASE}/upload-pdf`, {
+        method: "POST",
+        body: formData,
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "PDF upload failed.");
+      const covered = result.nodes_covered?.length
+        ? result.nodes_covered.join(", ")
+        : "no curriculum nodes detected";
+      setUploadStatus(`Indexed ${result.chunks_indexed} chunks from ${result.filename}. Nodes covered: ${covered}.`);
+    } catch (error) {
+      setUploadStatus(error.message || "PDF upload failed. Check that the backend is running.");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleSelectNode = async (nodeId) => {
+    setActiveNode(nodeId);
+    try {
+      const response = await fetch(`${API_BASE}/select-node`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ student_id: STUDENT_ID, node_id: nodeId }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not switch tutoring topic.");
+      setNodes(data.nodes || {});
+      setActiveNode(data.active_node || nodeId);
+      const title = data.nodes?.[nodeId]?.title || nodeId;
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", text: `Tutoring topic switched to ${title}. Ask a question or share your reasoning to begin.`, meta: null },
+      ]);
+    } catch (error) {
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", text: error.message || "Could not switch tutoring topic.", meta: null },
+      ]);
+    }
   };
 
   return (
@@ -209,9 +354,45 @@ export default function App() {
               15-Node Prerequisite DAG + Cognitive Load Telemetry + Deterministic Leak Guardrail
             </div>
           </div>
+          <span
+            role="status"
+            aria-label={llmStatus.mode === "openai" ? `OpenAI active: ${llmStatus.model}` : "Local fallback active"}
+            title={llmStatus.reason ? `Fallback reason: ${llmStatus.reason}` : undefined}
+            style={{
+              whiteSpace: "nowrap",
+              fontSize: "11px",
+              fontWeight: 700,
+              background: llmStatus.mode === "openai" ? "#052e16" : "#3f1d0b",
+              color: llmStatus.mode === "openai" ? "#86efac" : "#fdba74",
+              border: `1px solid ${llmStatus.mode === "openai" ? "#166534" : "#9a3412"}`,
+              borderRadius: "999px",
+              padding: "4px 9px",
+            }}
+          >
+            {llmStatus.mode === "openai" ? `LLM: ${llmStatus.model}` : llmStatus.mode === "checking" ? "LLM: Checking" : "LLM: Local Fallback"}
+          </span>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <button
+            type="button"
+            onClick={() => setUploadOpen((open) => !open)}
+            aria-expanded={uploadOpen}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              background: uploadOpen ? "#0c4a6e" : "#1e293b",
+              color: "#e2e8f0",
+              border: "1px solid #334155",
+              borderRadius: "8px",
+              padding: "6px 12px",
+              cursor: "pointer",
+              fontSize: "12px",
+            }}
+          >
+            <FileUp size={14} /> Upload PDF
+          </button>
           <button
             type="button"
             onClick={() => setShowInsights((visible) => !visible)}
@@ -252,6 +433,115 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {uploadOpen && (
+        <section
+          aria-label="Upload PDF notes or textbook"
+          style={{
+            margin: "12px 16px 0",
+            padding: "12px 14px",
+            background: "#0f172a",
+            border: "1px solid #1e293b",
+            borderRadius: "12px",
+            boxSizing: "border-box",
+            position: "relative",
+            zIndex: 1,
+            overflow: "visible",
+          }}
+        >
+          <form onSubmit={handlePdfUpload}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "10px",
+                alignItems: "end",
+                width: "100%",
+              }}
+            >
+              <label style={{ display: "grid", flex: "1 1 220px", minWidth: 0, gap: "5px", color: "#cbd5e1", fontSize: "11px" }}>
+                PDF file
+                <input
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  onChange={(event) => {
+                    setUploadFile(event.target.files?.[0] || null);
+                    setUploadStatus("");
+                  }}
+                  style={{ color: "#94a3b8", fontSize: "12px", lineHeight: 1.5, padding: "2px 0", maxWidth: "100%", minWidth: 0 }}
+                />
+              </label>
+
+              <div style={{ display: "flex", flex: "0 0 auto", gap: "4px", paddingBottom: "1px" }} aria-label="PDF source type">
+                {["notes", "textbook"].map((type) => (
+                  <button
+                    key={type}
+                    type="button"
+                    aria-pressed={uploadType === type}
+                    onClick={() => setUploadType(type)}
+                    style={{
+                      background: uploadType === type ? "#0c4a6e" : "#020617",
+                      border: "1px solid #334155",
+                      borderRadius: "7px",
+                      color: uploadType === type ? "#7dd3fc" : "#cbd5e1",
+                      padding: "7px 10px",
+                      cursor: "pointer",
+                      textTransform: "capitalize",
+                    }}
+                  >
+                    {type === "notes" ? "Notes" : "Textbook"}
+                  </button>
+                ))}
+              </div>
+
+              <label style={{ display: "grid", flex: "1 1 220px", minWidth: 0, gap: "5px", color: "#cbd5e1", fontSize: "11px" }}>
+                Target DAG node
+                <select
+                  name="node_id"
+                  defaultValue=""
+                  style={{
+                    background: "#020617",
+                    border: "1px solid #334155",
+                    borderRadius: "7px",
+                    color: "#e2e8f0",
+                    padding: "8px",
+                  }}
+                >
+                  <option value="">Auto-detect DAG Node</option>
+                  {curriculumNodes.map((node) => (
+                    <option key={node.node_id} value={node.node_id}>
+                      M{node.module} · {node.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <button
+                type="submit"
+                disabled={!uploadFile || uploading}
+                style={{
+                  flex: "0 0 auto",
+                  background: "#2563eb",
+                  color: "#fff",
+                  border: 0,
+                  borderRadius: "8px",
+                  padding: "9px 13px",
+                  cursor: uploadFile && !uploading ? "pointer" : "not-allowed",
+                  opacity: uploadFile && !uploading ? 1 : 0.6,
+                  fontWeight: 600,
+                }}
+              >
+                {uploading ? "Indexing…" : "Upload & Index"}
+              </button>
+            </div>
+          </form>
+          {uploadStatus && (
+            <div role="status" style={{ color: "#7dd3fc", fontSize: "12px", marginTop: "9px" }}>
+              {uploadStatus}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Main Split Screen */}
       <div
@@ -315,6 +605,7 @@ export default function App() {
               <div
                 key={idx}
                 data-testid={`chat-message-${m.role}`}
+                className={m.role === "assistant" ? "text-left" : undefined}
                 style={{
                   alignSelf: m.role === "user" ? "flex-end" : "flex-start",
                   maxWidth: "85%",
@@ -323,9 +614,10 @@ export default function App() {
                   borderRadius: "10px",
                   fontSize: "13.5px",
                   lineHeight: 1.45,
+                  ...(m.role === "assistant" ? { textAlign: "left" } : {}),
                 }}
               >
-                <div>{m.text}</div>
+                {m.role === "assistant" ? renderAssistantMarkdown(m.text) : <div>{m.text}</div>}
 
                 {m.meta && (
                   <div
@@ -337,6 +629,20 @@ export default function App() {
                       fontSize: "11px",
                     }}
                   >
+                    {m.meta.sources?.map((source) => (
+                      <span
+                        key={`${source.source}-${source.page || "source"}`}
+                        style={{
+                          background: "rgba(56, 189, 248, 0.08)",
+                          border: "1px solid rgba(56, 189, 248, 0.18)",
+                          padding: "2px 7px",
+                          borderRadius: "6px",
+                          color: "#94a3b8",
+                        }}
+                      >
+                        Source: {source.source}{source.page ? `, p. ${source.page}` : ""}
+                      </span>
+                    ))}
                     <span
                       style={{
                         background: "#0f172a",
@@ -567,7 +873,7 @@ export default function App() {
           </div>
 
           {/* 15-Node BCS515B DAG Visualizer */}
-          <DagGraph nodes={nodes} activeNode={activeNode} />
+          <DagGraph nodes={nodes} activeNode={activeNode} onSelectNode={handleSelectNode} />
         </div>
       </div>
     </div>

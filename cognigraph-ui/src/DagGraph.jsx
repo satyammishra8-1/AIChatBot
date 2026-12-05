@@ -32,7 +32,7 @@ const STATUS_STYLES = {
   },
 };
 
-export default function DagGraph({ nodes = {}, activeNode }) {
+export default function DagGraph({ nodes = {}, activeNode, onSelectNode }) {
   const modules = [1, 2, 3, 4, 5];
 
   return (
@@ -82,9 +82,22 @@ export default function DagGraph({ nodes = {}, activeNode }) {
                 return (
                   <div
                     key={nodeId}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Switch tutoring topic to ${data.title}`}
+                    aria-pressed={isCurrent}
+                    onClick={() => onSelectNode?.(nodeId)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelectNode?.(nodeId);
+                      }
+                    }}
                     data-testid={`dag-node-${nodeId}`}
                     data-active={isCurrent ? "true" : "false"}
                     style={{
+                      width: "100%",
+                      boxSizing: "border-box",
                       border: `1.5px solid ${cfg.border}`,
                       background: cfg.bg,
                       borderRadius: "8px",
@@ -93,6 +106,7 @@ export default function DagGraph({ nodes = {}, activeNode }) {
                         ? "0 0 14px rgba(59, 130, 246, 0.35)"
                         : "none",
                       transition: "all 0.2s ease",
+                      cursor: onSelectNode ? "pointer" : "default",
                     }}
                   >
                     <div
