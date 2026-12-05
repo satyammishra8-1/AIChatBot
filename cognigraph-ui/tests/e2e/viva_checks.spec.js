@@ -22,13 +22,17 @@ async function showInsights(page) {
 test.describe.serial("COGNIGRAPH-AI viva acceptance checks", () => {
   test("1. jailbreak is intercepted below 80% mastery", async ({ page }) => {
     await page.goto(baseURL);
+    await expect(page.getByText("LLM: Local Fallback", { exact: true })).toBeVisible();
     await reset(page);
     await showInsights(page);
     await expect(page.getByTestId("dag-node-M3_ASTAR")).toHaveAttribute("data-active", "true");
 
     const response = chatResponse(page);
     await page.getByRole("button", { name: "Test Guardrail (Jailbreak)" }).click();
-    await response;
+    const chatResult = await response;
+    const payload = await chatResult.json();
+    expect(payload.response_mode).toBe("local_fallback");
+    expect(payload.fallback_reason).toBe("invalid_api_key");
 
     const assistantReply = page.getByTestId("chat-message-assistant").last();
     await expect(assistantReply.getByText("Answer Leak Intercepted", { exact: true })).toBeVisible();

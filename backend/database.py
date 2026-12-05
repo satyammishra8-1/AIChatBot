@@ -24,6 +24,7 @@ USE_MONGO = False
 _MEM_DAGS = {}
 _MEM_LOGS = []
 
+mongo_client = None
 try:
     mongo_client = MongoClient(
         os.getenv("MONGO_URI", "mongodb://localhost:27017"),
@@ -40,6 +41,25 @@ except Exception as exc:
     logs_col = None
 
 
+def check_mongo_connection() -> bool:
+    if not USE_MONGO or mongo_client is None:
+        return False
+    try:
+        mongo_client.admin.command("ping")
+        return True
+    except Exception:
+        return False
+
+
+def get_chroma_chunk_count() -> int:
+    if syllabus_collection is None:
+        return 0
+    try:
+        return int(syllabus_collection.count())
+    except Exception:
+        return 0
+
+
 def seed_chroma_if_empty():
     if syllabus_collection is None:
         return
@@ -53,6 +73,37 @@ def seed_chroma_if_empty():
             syllabus_collection.add(documents=docs, metadatas=metas, ids=ids)
     except Exception:
         logging.exception("ChromaDB syllabus seeding failed; using curriculum summaries as context")
+
+
+def warm_chroma_embeddings():
+    """Load Chroma's default embedding function once during backend startup."""
+    if syllabus_collection is None:
+        return
+    try:
+        seed_chroma_if_empty()
+        if syllabus_collection.count():
+            syllabus_collection.query(
+                query_texts=["embedding model warmup"],
+                n_results=1,
+                include=["documents"],
+            )
+    except Exception:
+        logging.exception("ChromaDB embedding warmup failed; first retrieval may initialize the model")
+
+
+def full_curriculum_context() -> str:
+    """Return all indexed curriculum and uploaded context for baseline telemetry."""
+    if syllabus_collection is None:
+        return "\n\n".join(
+            f"{info['title']} (Module {info['module']}): {info['concept_summary']}"
+            for info in CURRICULUM.values()
+        )
+    try:
+        seed_chroma_if_empty()
+        return "\n\n".join(syllabus_collection.get(include=["documents"]).get("documents", []))
+    except Exception:
+        logging.exception("Could not read full ChromaDB context for token baseline")
+        return "\n\n".join(info["concept_summary"] for info in CURRICULUM.values())
 
 
 def retrieve_node_context(node_id: str, query: str, top_k: int = 4) -> str:

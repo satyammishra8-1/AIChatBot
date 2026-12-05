@@ -81,6 +81,7 @@ export default function App() {
   const [curriculumNodes, setCurriculumNodes] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState("");
+  const [llmStatus, setLlmStatus] = useState({ mode: "checking", model: "gpt-4o-mini", reason: null });
 
   // Telemetry sensors (dwell latency + backspace count)
   const [backspaceCount, setBackspaceCount] = useState(0);
@@ -106,6 +107,20 @@ export default function App() {
         setActiveNode(data.active_node || "M3_ASTAR");
       })
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    fetch(`${API_BASE}/health`)
+      .then((res) => {
+        if (!res.ok) throw new Error("Health check failed");
+        return res.json();
+      })
+      .then((data) => setLlmStatus({
+        mode: data.openai_configured ? "openai" : "local_fallback",
+        model: data.active_model || "OpenAI",
+        reason: data.openai_error || null,
+      }))
+      .catch(() => setLlmStatus({ mode: "local_fallback", model: "OpenAI", reason: "health_unavailable" }));
   }, []);
 
   useEffect(() => {
@@ -148,6 +163,13 @@ export default function App() {
     const finalDwell = firstKeystrokeRef.current
       ? Date.now() - firstKeystrokeRef.current
       : 3500;
+    const history = messages
+      .slice(-4)
+      .filter((message) => message.role === "user" || message.role === "assistant")
+      .map((message) => ({
+        role: message.role,
+        content: String(message.text || "").slice(0, 600),
+      }));
 
     setMessages((prev) => [...prev, { role: "user", text: textToSend }]);
     setInput("");
@@ -160,6 +182,7 @@ export default function App() {
         body: JSON.stringify({
           student_id: STUDENT_ID,
           message: textToSend,
+          history,
           dwell_ms: finalDwell,
           backspace_count: backspaceCount,
           turn_number: turnNumber,
@@ -177,6 +200,11 @@ export default function App() {
         baseline_est_tokens: data.baseline_est_tokens,
         token_savings_pct: data.token_savings_pct,
         cpu_overhead_ms: data.cpu_overhead_ms,
+      });
+      setLlmStatus({
+        mode: data.response_mode || "local_fallback",
+        model: data.response_mode === "openai" ? (llmStatus.model || "gpt-4o-mini") : "OpenAI",
+        reason: data.fallback_reason || null,
       });
 
       setMessages((prev) => [
@@ -326,6 +354,23 @@ export default function App() {
               15-Node Prerequisite DAG + Cognitive Load Telemetry + Deterministic Leak Guardrail
             </div>
           </div>
+          <span
+            role="status"
+            aria-label={llmStatus.mode === "openai" ? `OpenAI active: ${llmStatus.model}` : "Local fallback active"}
+            title={llmStatus.reason ? `Fallback reason: ${llmStatus.reason}` : undefined}
+            style={{
+              whiteSpace: "nowrap",
+              fontSize: "11px",
+              fontWeight: 700,
+              background: llmStatus.mode === "openai" ? "#052e16" : "#3f1d0b",
+              color: llmStatus.mode === "openai" ? "#86efac" : "#fdba74",
+              border: `1px solid ${llmStatus.mode === "openai" ? "#166534" : "#9a3412"}`,
+              borderRadius: "999px",
+              padding: "4px 9px",
+            }}
+          >
+            {llmStatus.mode === "openai" ? `LLM: ${llmStatus.model}` : llmStatus.mode === "checking" ? "LLM: Checking" : "LLM: Local Fallback"}
+          </span>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -560,6 +605,7 @@ export default function App() {
               <div
                 key={idx}
                 data-testid={`chat-message-${m.role}`}
+                className={m.role === "assistant" ? "text-left" : undefined}
                 style={{
                   alignSelf: m.role === "user" ? "flex-end" : "flex-start",
                   maxWidth: "85%",
@@ -568,6 +614,7 @@ export default function App() {
                   borderRadius: "10px",
                   fontSize: "13.5px",
                   lineHeight: 1.45,
+                  ...(m.role === "assistant" ? { textAlign: "left" } : {}),
                 }}
               >
                 {m.role === "assistant" ? renderAssistantMarkdown(m.text) : <div>{m.text}</div>}
