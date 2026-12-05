@@ -2,12 +2,12 @@ import os
 import json
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 import chromadb
 from pymongo import MongoClient
 from dotenv import load_dotenv
 
-load_dotenv()
-
+load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 try:
     chroma_client = chromadb.PersistentClient(path="./chroma_bcs515b")
     syllabus_collection = chroma_client.get_or_create_collection(name="bcs515b_notes")
@@ -19,7 +19,7 @@ except Exception:
 with open("bcs515b_dag.json", "r", encoding="utf-8") as f:
     CURRICULUM = json.load(f)
 
-# Try MongoDB (Atlas or local) with a fast 2s timeout; fallback to in-memory store if offline
+# Try MongoDB (Atlas or local); fall back to in-memory storage if unavailable.
 USE_MONGO = False
 _MEM_DAGS = {}
 _MEM_LOGS = []
@@ -27,14 +27,15 @@ _MEM_LOGS = []
 try:
     mongo_client = MongoClient(
         os.getenv("MONGO_URI", "mongodb://localhost:27017"),
-        serverSelectionTimeoutMS=2000,
+        serverSelectionTimeoutMS=5000,
     )
     mongo_client.admin.command("ping")
     db = mongo_client["cognigraph_ai"]
     dags_col = db["student_dags"]
     logs_col = db["telemetry_logs"]
     USE_MONGO = True
-except Exception:
+except Exception as exc:
+    logging.exception("MongoDB connection failed; using in-memory fallback: %s", exc)
     dags_col = None
     logs_col = None
 
