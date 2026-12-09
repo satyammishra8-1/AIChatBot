@@ -61,6 +61,187 @@ function renderAssistantMarkdown(text) {
 const API_BASE = "http://127.0.0.1:8000";
 const STUDENT_ID = "rohith_bcs515b";
 
+const formatTokens = (value) => Math.round(Number(value) || 0).toLocaleString();
+
+function ComparisonBar({ label, value, widthPct, color, note }) {
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", marginBottom: "4px", color: "#e2e8f0", fontSize: "10px" }}>
+        <span>{label}</span>
+        <strong style={{ color, whiteSpace: "nowrap" }}>{value}{note ? ` (${note})` : ""}</strong>
+      </div>
+      <div style={{ height: "10px", overflow: "hidden", borderRadius: "999px", background: "#1e293b" }}>
+        <div style={{ height: "100%", width: `${Math.max(widthPct > 0 ? 1.2 : 0, Math.min(100, widthPct))}%`, borderRadius: "999px", background: color, boxShadow: `0 0 10px ${color}66`, transition: "width 300ms ease" }} />
+      </div>
+    </div>
+  );
+}
+
+function TelemetryComparisonBars({ telemetry }) {
+  const baselineTokens = Math.max(0, Number(telemetry.baseline_est_tokens) || 0);
+  const graphTokens = Math.max(0, Number(telemetry.prompt_tokens) || 0);
+  const normalKb = (baselineTokens * 4) / 1024;
+  const payloadBytes = Number(telemetry.payload_bytes) || graphTokens * 4;
+  const cogniKb = payloadBytes / 1024;
+  const tokenRatio = baselineTokens ? (graphTokens / baselineTokens) * 100 : 0;
+  const networkRatio = normalKb ? (cogniKb / normalKb) * 100 : 0;
+  const savedPct = Number(telemetry.token_savings_pct) || 0;
+
+  return (
+    <div aria-label="Live network and processing comparison" style={{ display: "grid", gap: "10px", marginTop: "14px", paddingTop: "12px", borderTop: "1px solid #1e293b" }}>
+      <div style={{ color: "#7dd3fc", fontSize: "11px", fontWeight: 800, letterSpacing: "0.02em" }}>Network Data Sent / Turn</div>
+      <div style={{ display: "grid", gap: "8px", marginTop: "-7px" }}>
+        <ComparisonBar label="Normal AI Chatbot" value={`${normalKb.toFixed(1)} KB`} widthPct={normalKb ? 100 : 0} color="#f97316" />
+        <ComparisonBar label="COGNIGRAPH-AI" value={`${cogniKb.toFixed(1)} KB`} widthPct={networkRatio} color="#22c55e" note={`${savedPct}% Saved`} />
+      </div>
+
+      <div style={{ color: "#7dd3fc", fontSize: "11px", fontWeight: 800, letterSpacing: "0.02em", marginTop: "2px" }}>Processing Load (Tokens / Turn)</div>
+      <div style={{ color: "#94a3b8", fontSize: "9px", lineHeight: 1.4, marginTop: "-8px" }}>Normal AI sends the entire syllabus + chat history every turn; COGNIGRAPH-AI sends only 1 active topic + 4 recent messages.</div>
+      <div style={{ display: "grid", gap: "8px", marginTop: "-7px" }}>
+        <ComparisonBar label="Full Syllabus Baseline" value={`${formatTokens(baselineTokens)} tokens`} widthPct={baselineTokens ? 100 : 0} color="#f97316" />
+        <ComparisonBar label="COGNIGRAPH-AI O(1) Graph" value={`${formatTokens(graphTokens)} tokens`} widthPct={tokenRatio} color="#22c55e" />
+      </div>
+      <div style={{ color: "#94a3b8", fontSize: "9px", lineHeight: 1.4 }}>Shorter prompts also reduce the KV-cache memory footprint during inference.</div>
+    </div>
+  );
+}
+
+function BenchmarkSparkline({ logs, onExport, telemetry }) {
+  const width = 430;
+  const height = 188;
+  const plot = { left: 42, right: 412, top: 22, bottom: 142 };
+  const chartData = logs.slice(-8).map((entry, index) => {
+    const turn = Number(entry.turn_number) || index + 1;
+    const fullContextTokens = Math.max(1, Number(entry.baseline_est_tokens) || 0);
+    return {
+      turn,
+      normal: fullContextTokens * Math.max(1, turn),
+      cogni: Math.max(1, Number(entry.prompt_tokens) || 0),
+    };
+  });
+  const maxTurn = Math.max(1, ...chartData.map((entry) => entry.turn));
+  const minTurn = chartData.length > 1 ? Math.min(...chartData.map((entry) => entry.turn)) : Math.max(1, maxTurn - 1);
+  const maxTokens = Math.max(1, ...chartData.flatMap((entry) => [entry.normal, entry.cogni]));
+  const yMax = maxTokens * 1.12;
+  const xFor = (turn) => plot.left + ((turn - minTurn) / Math.max(1, maxTurn - minTurn)) * (plot.right - plot.left);
+  const yFor = (tokens) => plot.bottom - (tokens / yMax) * (plot.bottom - plot.top);
+  const pointsFor = (key) => chartData.map((entry) => `${xFor(entry.turn)},${yFor(entry[key])}`).join(" ");
+  const gapPoints = chartData.length > 1
+    ? `${chartData.map((entry) => `${xFor(entry.turn)},${yFor(entry.normal)}`).join(" ")} ${chartData.slice().reverse().map((entry) => `${xFor(entry.turn)},${yFor(entry.cogni)}`).join(" ")}`
+    : "";
+  const areaPoints = chartData.length
+    ? `${pointsFor("cogni")} ${chartData.slice().reverse().map((entry) => `${xFor(entry.turn)},${plot.bottom}`).join(" ")}`
+    : "";
+  const ticks = [0, Math.round(yMax / 2), Math.round(yMax)];
+  const currentSavings = Number(telemetry.token_savings_pct) || 0;
+  const mid = chartData[Math.floor(chartData.length / 2)];
+
+  return (
+    <div style={{ marginTop: "14px", borderTop: "1px solid #1e293b", paddingTop: "12px" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "5px" }}>
+        <div style={{ color: "#e2e8f0", fontWeight: 700, fontSize: "11px" }}>Turn-by-Turn Prompt Scaling <span style={{ color: "#64748b", fontWeight: 400 }}>(linear scale · tokens)</span></div>
+        <button type="button" onClick={onExport} disabled={!logs.length} style={{ background: "#0f766e", border: "1px solid #14b8a6", borderRadius: "6px", color: "#ecfeff", padding: "5px 7px", fontSize: "10px", fontWeight: 700, cursor: logs.length ? "pointer" : "not-allowed", whiteSpace: "nowrap" }}>
+          Download Report CSV
+        </button>
+      </div>
+      {chartData.length ? (
+        <>
+          <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Linear comparison of normal AI O(N) prompt growth and COGNIGRAPH O(1) prompt tokens per turn" style={{ display: "block", width: "100%" }}>
+            <defs>
+              <linearGradient id="cogniAreaFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#10b981" stopOpacity="0.28" /><stop offset="100%" stopColor="#10b981" stopOpacity="0.02" /></linearGradient>
+              <filter id="cogniLineGlow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.5" result="blur" /><feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
+            </defs>
+            {ticks.map((tick, index) => (
+              <g key={`${tick}-${index}`}>
+                <line x1={plot.left} x2={plot.right} y1={yFor(tick)} y2={yFor(tick)} stroke="#1e293b" strokeDasharray="3 4" />
+                <text x={plot.left - 6} y={yFor(tick) + 3} textAnchor="end" fill="#94a3b8" fontSize="8">{tick >= 1000 ? `${(tick / 1000).toFixed(tick >= 10000 ? 0 : 1)}k` : tick}</text>
+              </g>
+            ))}
+            <polygon points={gapPoints} fill="#a78bfa" fillOpacity="0.11" />
+            <polygon points={areaPoints} fill="url(#cogniAreaFill)" />
+            <polyline points={pointsFor("normal")} fill="none" stroke="#f97316" strokeWidth="2.2" strokeDasharray="6 4" strokeLinejoin="round" />
+            <polyline points={pointsFor("cogni")} fill="none" stroke="#10b981" strokeWidth="2.8" strokeLinejoin="round" strokeLinecap="round" filter="url(#cogniLineGlow)" />
+            {chartData.map((entry, index) => (
+              <g key={`${entry.turn}-${index}`}>
+                <circle cx={xFor(entry.turn)} cy={yFor(entry.normal)} r="3" fill="#f97316"><title>{`Turn ${entry.turn}: Normal AI Chatbot ${formatTokens(entry.normal)} tokens`}</title></circle>
+                <circle cx={xFor(entry.turn)} cy={yFor(entry.cogni)} r="3.5" fill="#10b981"><title>{`Turn ${entry.turn}: COGNIGRAPH-AI ${formatTokens(entry.cogni)} tokens`}</title></circle>
+                <text x={xFor(entry.turn)} y={plot.bottom + 15} textAnchor="middle" fill="#94a3b8" fontSize="7">Turn {entry.turn}</text>
+              </g>
+            ))}
+            {mid && chartData.length > 1 && <g>
+              <rect x={plot.left + 95} y={plot.top + 28} width="174" height="17" rx="8" fill="#1e1b4b" stroke="#7c3aed" strokeOpacity="0.7" />
+              <text x={plot.left + 182} y={plot.top + 39.5} textAnchor="middle" fill="#ddd6fe" fontSize="8" fontWeight="700">{currentSavings}% Congestion &amp; Memory Saved</text>
+            </g>}
+            <text x={plot.right - 2} y={Math.max(plot.top + 8, yFor(chartData[chartData.length - 1].normal) - 5)} textAnchor="end" fill="#fdba74" fontSize="7" fontWeight="700">Normal AI O(N)</text>
+            <text x={plot.right - 2} y={Math.min(plot.bottom - 3, yFor(chartData[chartData.length - 1].cogni) - 5)} textAnchor="end" fill="#6ee7b7" fontSize="7" fontWeight="700">COGNIGRAPH O(1)</text>
+            <line x1={plot.left} x2={plot.right} y1={plot.bottom} y2={plot.bottom} stroke="#475569" />
+          </svg>
+          <div style={{ display: "grid", gap: "5px", color: "#cbd5e1", fontSize: "9px", lineHeight: 1.35, marginTop: "4px" }}>
+            <span><i style={{ display: "inline-block", width: "15px", borderTop: "2px dashed #f97316", margin: "0 6px 3px 0" }} />Normal AI Chatbot (Grows O(N) Every Turn)</span>
+            <span><i style={{ display: "inline-block", width: "15px", borderTop: "3px solid #10b981", boxShadow: "0 0 5px #10b981", margin: "0 6px 3px 0" }} />COGNIGRAPH-AI (Flat O(1) Graph Memory)</span>
+          </div>
+        </>
+      ) : <div style={{ color: "#64748b", fontSize: "10px", padding: "18px 0", textAlign: "center" }}>Turn history will appear after your first chat response.</div>}
+    </div>
+  );
+}
+
+function TelemetryComparisonTable({ telemetry }) {
+  const baseline = Number(telemetry.baseline_est_tokens) || 0;
+  const prompt = Number(telemetry.prompt_tokens) || 0;
+  const normalKb = ((baseline * 4) / 1024).toFixed(1);
+  const graphKb = (((Number(telemetry.payload_bytes) || prompt * 4) / 1024)).toFixed(1);
+  const rows = [
+    ["Data Sent / Turn", `${normalKb} KB`, `${graphKb} KB (${Number(telemetry.token_savings_pct) || 0}% less)`, "Less network traffic"],
+    ["Memory Growth", "Increases every turn O(N)", "Stays constant O(1)", "Smaller context cache"],
+    ["Wrong Answer Handling", "Moves on / may leak answers", "Backtracks to prerequisite + blocks leaks", "Guided recovery"],
+    ["Local Graph Routing", "None", `${Math.round(Number(telemetry.cpu_overhead_ms) || 0)} ms deterministic check`, "On-device graph step"],
+  ];
+
+  return (
+    <div style={{ marginTop: "12px", borderTop: "1px solid #1e293b", paddingTop: "12px" }}>
+      <div style={{ color: "#e2e8f0", fontSize: "11px", fontWeight: 700, marginBottom: "7px" }}>Plain-English Comparison</div>
+      <div style={{ overflowX: "auto", border: "1px solid #1e293b", borderRadius: "7px" }}>
+        <table style={{ width: "100%", minWidth: "490px", borderCollapse: "collapse", fontSize: "8px", lineHeight: 1.35, color: "#cbd5e1", textAlign: "left" }}>
+          <thead><tr style={{ background: "#111c30", color: "#7dd3fc" }}>{["Measure", "Normal AI Chatbot", "COGNIGRAPH-AI", "Effect"].map((heading) => <th key={heading} style={{ padding: "6px 5px", borderBottom: "1px solid #334155" }}>{heading}</th>)}</tr></thead>
+          <tbody>{rows.map((row) => <tr key={row[0]}>{row.map((cell, index) => <td key={`${row[0]}-${index}`} style={{ padding: "6px 5px", borderBottom: "1px solid #1e293b", color: index === 2 ? "#6ee7b7" : "#cbd5e1" }}>{cell}</td>)}</tr>)}</tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function exportBenchmarkCsv(logs) {
+  const header = ["turn_number", "prompt_tokens", "baseline_est_tokens", "standard_rag_tokens", "network_normal_kb", "network_cognigraph_kb", "network_saved_pct", "token_savings_pct", "cli_score", "cpu_overhead_ms"];
+  const rows = logs.map((entry, index) => {
+    const turn = Math.max(1, Number(entry.turn_number) || index + 1);
+    const baselineTokens = Math.max(0, Number(entry.baseline_est_tokens) || 0);
+    const promptTokens = Math.max(0, Number(entry.prompt_tokens) || 0);
+    const normalBytes = baselineTokens * 4;
+    const cogniBytes = Number(entry.payload_bytes) || promptTokens * 4;
+    const networkSavedPct = normalBytes ? ((1 - (cogniBytes / normalBytes)) * 100).toFixed(1) : 0;
+    return [
+      entry.turn_number ?? index + 1,
+      promptTokens,
+      baselineTokens,
+      baselineTokens * turn,
+      (normalBytes / 1024).toFixed(1),
+      (cogniBytes / 1024).toFixed(1),
+      networkSavedPct,
+      entry.token_savings_pct ?? 0,
+      entry.cli_score ?? 0,
+      entry.cpu_overhead_ms ?? 0,
+    ];
+  });
+  const csv = [header, ...rows].map((row) => row.join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "cognigraph-benchmark.csv";
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 export default function App() {
   const [messages, setMessages] = useState([
     {
@@ -82,6 +263,7 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState("");
   const [llmStatus, setLlmStatus] = useState({ mode: "checking", model: "gpt-4o-mini", reason: null });
+  const [benchmarkHistory, setBenchmarkHistory] = useState([]);
 
   // Telemetry sensors (dwell latency + backspace count)
   const [backspaceCount, setBackspaceCount] = useState(0);
@@ -132,6 +314,39 @@ export default function App() {
       .then(setCurriculumNodes)
       .catch(() => setUploadStatus("Could not load curriculum nodes; automatic mapping is still available."));
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${API_BASE}/api/metrics/${STUDENT_ID}`)
+      .then((res) => {
+        if (!res.ok) throw new Error("Could not load benchmark history");
+        return res.json();
+      })
+      .then((data) => {
+        if (!cancelled) {
+          const logs = Array.isArray(data.logs) ? data.logs : [];
+          const orderedLogs = logs.sort((a, b) => (Number(a.turn_number) || 0) - (Number(b.turn_number) || 0));
+          setBenchmarkHistory(orderedLogs);
+          const latestLog = orderedLogs[orderedLogs.length - 1];
+          if (latestLog) {
+            setLatestTelemetry((current) => ({
+              ...current,
+              prompt_tokens: latestLog.prompt_tokens ?? current.prompt_tokens,
+              baseline_est_tokens: latestLog.baseline_est_tokens ?? current.baseline_est_tokens,
+              payload_bytes: latestLog.payload_bytes ?? current.payload_bytes,
+              token_savings_pct: latestLog.token_savings_pct ?? current.token_savings_pct,
+              cpu_overhead_ms: latestLog.cpu_overhead_ms ?? current.cpu_overhead_ms,
+              cli_score: latestLog.cli_score ?? current.cli_score,
+              cli_state: latestLog.cli_state ?? current.cli_state,
+            }));
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setBenchmarkHistory([]);
+      });
+    return () => { cancelled = true; };
+  }, [turnNumber]);
 
   // Live dwell timer while typing
   useEffect(() => {
@@ -198,12 +413,13 @@ export default function App() {
         cli_state: data.cli_state,
         prompt_tokens: data.prompt_tokens,
         baseline_est_tokens: data.baseline_est_tokens,
+        payload_bytes: data.payload_bytes,
         token_savings_pct: data.token_savings_pct,
         cpu_overhead_ms: data.cpu_overhead_ms,
       });
       setLlmStatus({
         mode: data.response_mode || "local_fallback",
-        model: data.response_mode === "openai" ? (llmStatus.model || "gpt-4o-mini") : "OpenAI",
+        model: data.response_mode === "openai" ? (data.used_model || llmStatus.model || "gpt-4o-mini") : "OpenAI",
         reason: data.fallback_reason || null,
       });
 
@@ -247,6 +463,7 @@ export default function App() {
     setNodes(data.nodes || {});
     setActiveNode(data.active_node || "M3_ASTAR");
     setTurnNumber(1);
+    setBenchmarkHistory([]);
     setMessages([
       {
         role: "assistant",
@@ -840,6 +1057,14 @@ export default function App() {
             >
               <BarChart3 size={15} /> Live Patent Telemetry (Section 3(k) Technical Effect)
             </div>
+            <div aria-label="Live efficiency impact" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "7px", marginBottom: "9px" }}>
+              <div style={{ background: "linear-gradient(110deg, #064e3b, #052e16)", border: "1px solid #059669", borderRadius: "8px", padding: "8px 9px", color: "#a7f3d0", fontSize: "12px", fontWeight: 800, textAlign: "center" }}>
+                {Math.round((Number(latestTelemetry.baseline_est_tokens) || 0) / Math.max(1, Number(latestTelemetry.prompt_tokens) || 0))}× Less Data Sent
+              </div>
+              <div style={{ background: "linear-gradient(110deg, #172554, #1e1b4b)", border: "1px solid #6366f1", borderRadius: "8px", padding: "8px 9px", color: "#c7d2fe", fontSize: "12px", fontWeight: 800, textAlign: "center" }}>
+                {Number(latestTelemetry.token_savings_pct) || 0}% Lower Network &amp; Memory Load
+              </div>
+            </div>
             <div
               style={{
                 display: "grid",
@@ -870,6 +1095,9 @@ export default function App() {
                 </div>
               </div>
             </div>
+            <TelemetryComparisonBars telemetry={latestTelemetry} />
+            <BenchmarkSparkline logs={benchmarkHistory} onExport={() => exportBenchmarkCsv(benchmarkHistory)} telemetry={latestTelemetry} />
+            <TelemetryComparisonTable telemetry={latestTelemetry} />
           </div>
 
           {/* 15-Node BCS515B DAG Visualizer */}
