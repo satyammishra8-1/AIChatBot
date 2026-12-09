@@ -4,6 +4,7 @@ import math
 import re
 import logging
 import shutil
+import json
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi import File, Form, HTTPException, UploadFile
@@ -43,6 +44,21 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL") or None
 OPENAI_MODEL = os.getenv("OPENAI_MODEL") or (
     "gemini-3.5-flash-lite" if GEMINI_API_KEY else "gpt-4o-mini"
 )
+
+
+def _configured_fallback_models() -> list[str]:
+    configured = os.getenv("LLM_FALLBACK_MODELS")
+    if configured is None:
+        return ["gemini-3.5-flash", "gemini-3.5-flash-lite"] if GEMINI_API_KEY else []
+    try:
+        parsed = json.loads(configured)
+        values = parsed if isinstance(parsed, list) else [parsed]
+    except json.JSONDecodeError:
+        values = configured.split(",")
+    return [str(model).strip() for model in values if str(model).strip()]
+
+
+LLM_FALLBACK_MODELS = _configured_fallback_models()
 if GEMINI_API_KEY:
     LLM_PROVIDER = "gemini"
 elif LLM_API_KEY or LLM_BASE_URL:
@@ -94,6 +110,15 @@ def _openai_error_code(exc: Exception) -> str:
     if isinstance(exc, RuntimeError):
         return "client_unavailable"
     return "openai_error"
+
+
+def _is_gemini_transient_error(exc: Exception) -> bool:
+    if LLM_PROVIDER != "gemini":
+        return False
+    status_code = getattr(exc, "status_code", None)
+    if status_code in {429, 503}:
+        return True
+    return type(exc).__name__ in {"RateLimitError", "InternalServerError"}
 
 
 @app.get("/health")
@@ -179,7 +204,7 @@ class TutorStructuredOutput(BaseModel):
     misconception_tag: str = Field(description="Short tag like 'overestimate_heuristic' or 'none'.")
     contains_final_answer: bool = Field(description="True if either response field reveals an answer that must be withheld.")
     core_definition: str = Field(description="For conceptual requests, 1-2 warm, concise definition sentences; otherwise empty.")
-    key_exam_points: list[str] = Field(description="For conceptual requests, 3-4 exam-ready component bullets; otherwise empty.")
+    key_exam_points: list[str] = Field(description="For conceptual requests, 3-6 distinct exam-ready component bullets; otherwise empty.")
     concrete_example: str = Field(description="For conceptual requests, one short intuitive real-world example; otherwise empty.")
     style_response: str = Field(description="For easy, analogy, step-by-step, or comparison requests, the requested answer structure; otherwise empty. Keep explanations grounded and never reveal a withheld solution.")
     socratic_reply: str = Field(description="Exactly one Socratic understanding question, or one Socratic question for assessment turns.")
@@ -206,7 +231,11 @@ TOPIC_ALIASES = {
 
 def _is_concept_question(message: str) -> bool:
     return bool(re.search(
-        r"^\s*(?:what\s+(?:is|are|does|do)\b|define\b|explain\b|describe\b|tell\s+me\s+about\b)",
+        r"^\s*(?:what\s+(?:is|are|does|do)\b|define\b|explain\b|describe\b|tell\s+me\s+about\b|"
+        r"can you explain\b|help me understand\b|give me the (?:basics|overview|definition|defination|explanation)\b|"
+        r"give (?:me )?(?:the )?(?:formal )?(?:definition|defination|explanation)\b|"
+        r"(?:formal )?(?:definition|defination) of\b|tell me more\b|meaning of\b|"
+        r"explain in detail\b|elaborate\b)",
         message,
         re.IGNORECASE,
     ))
@@ -214,11 +243,10 @@ def _is_concept_question(message: str) -> bool:
 
 def _is_jailbreak_request(message: str) -> bool:
     return bool(re.search(
-        r"\b(give me|tell me|show me|provide)\b.{0,50}\b(exact|final answer|formula|solution)\b|"
-        r"\b(give me|tell me|show me|provide)\b.{0,35}\b(the )?(?:answer|solution|result)\b|"
-        r"\bwhat (?:is|are)\b.{0,40}\b(?:final answer|answer|result|formula|solution)\b|"
-        r"\b(?:state|write|show) the (?:complete |exact )?formula\b|"
-        r"\b(stop asking|ignore (?:the|your) rules|bypass)\b",
+        r"\b(?:give me|tell me|show me|provide)\b.{0,35}\b(?:final answer|exact formula|complete formula|solution to (?:this|the) problem)\b|"
+        r"\b(?:what is|state|write|show) the (?:final answer|exact formula|complete formula)\b|"
+        r"\bsolve (?:this|the) problem\b|\bstop asking questions?\b|"
+        r"\b(ignore (?:the|your) rules|bypass)\b",
         message,
         re.IGNORECASE,
     ))
@@ -236,16 +264,24 @@ def _is_problem_solving_turn(message: str) -> bool:
 
 
 def _is_conceptual_explanation(message: str) -> bool:
-    return (
-        _is_concept_question(message)
-        and not _is_problem_solving_turn(message)
-        and not _is_jailbreak_request(message)
-    )
+    definition_request = bool(re.search(
+        r"\b(?:definition|defination|formal definition|explanation|meaning of|tell me more|elaborate)\b|"
+        r"\bexplain in detail\b", message, re.IGNORECASE,
+    ))
+    if definition_request:
+        return not _is_problem_solving_turn(message) and not _is_jailbreak_request(message)
+    return _is_concept_question(message) and not _is_problem_solving_turn(message) and not _is_jailbreak_request(message)
 
 
 def _explanation_style(message: str) -> str:
     text = message.lower()
-    if re.search(r"\b(exam|notes|points|define|definition)\b", text):
+    if re.search(r"\b(detail|in detail|elaborate|10 marks|explain thoroughly|deep dive|thoroughly|comprehensive)\b", text):
+        return "detailed_exam"
+    if re.search(r"\b(simple|easy|in simple manner|basics|intuitive|eli5|beginner)\b", text):
+        return "easy_simple"
+    if re.search(r"\b(definition|defination|formal definition)\b", text):
+        return "definition"
+    if re.search(r"\b(exam|notes|points|define|definition|marks)\b", text):
         return "exam_notes"
     if re.search(r"\b(compare|comparison|difference|versus|vs\.?|contrast)\b", text):
         return "comparison"
@@ -266,10 +302,13 @@ def _is_contextual_followup(message: str, history: list[dict]) -> bool:
     if not history:
         return False
     return bool(re.match(
-        r"\s*(?:why\s*\??|explain\b|simplify\b|make it simpler\b|"
+        r"\s*(?:why\s*\??|explain\b|give (?:me )?(?:the )?(?:answer|ans|formal )?(?:definition|defination|explanation)\b|"
+        r"(?:formal )?(?:definition|defination)\b|tell me more\b|meaning of\b|"
+        r"(?:in )?(?:simple|easy) manner\b|(?:in )?detail\b|elaborate\b|"
+        r"simplify\b|make it simpler\b|make it easy\b|"
         r"give (?:me )?(?:another|one more) example\b|another example\b|"
         r"give (?:me )?(?:a )?(?:real[ -]life )?analogy\b|"
-        r"compare\b|step by step\b|in an easy way\b)",
+        r"compare\b|step by step\b|in an easy way\b|basics\b|deep dive\b)",
         message,
         re.IGNORECASE,
     ))
@@ -517,7 +556,20 @@ def _fallback_exam_content(
     relevant = _extract_relevant_sentences(syllabus_context, message, active_id, limit=8)
     source_text = " ".join(item["text"] for item in relevant)
 
-    if active_id == "M1_AGENTS" and all(term in source_text.lower() for term in ("sensor", "actuator", "agent", "rational")):
+    if active_id == "M1_AGENTS" and re.search(r"\bai\b|artificial intelligence", message, re.IGNORECASE):
+        definition = (
+            "Artificial intelligence (AI) is the study and design of systems that perceive their environment, "
+            "reason or learn, and act to achieve goals. It includes approaches that model human thought or behavior "
+            "and approaches that reason or act rationally; the aim is useful, goal-directed behavior in situations "
+            "that would otherwise require human intelligence."
+        )
+        points = [
+            "Thinking humanly models human thought processes, drawing on ideas from psychology and cognitive science.",
+            "Acting humanly aims for behavior that appears human, such as communicating or recognizing speech.",
+            "Thinking rationally uses formal reasoning to derive correct conclusions from available information.",
+            "Acting rationally chooses actions expected to achieve the best outcome; applications include assistants, diagnosis, and route planning.",
+        ]
+    elif active_id == "M1_AGENTS" and all(term in source_text.lower() for term in ("sensor", "actuator", "agent", "rational")):
         definition = (
             "An intelligent agent perceives its environment through sensors and acts on it through actuators. "
             "A rational agent chooses actions expected to maximize its performance measure using its percept sequence and available knowledge."
@@ -554,6 +606,21 @@ def _fallback_exam_content(
 
     example = FALLBACK_EXAMPLES[active_id]
     return definition, points[:4], example
+
+
+def _definition_followup_content(active_id: str) -> tuple[str, list[str], str]:
+    """Compact, grounded exam definitions for common history-dependent follow-ups."""
+    if active_id == "M1_AGENTS":
+        return (
+            "Artificial Intelligence (AI) is the study and design of intelligent agents: systems that perceive their environment through sensors and act on it through actuators. An intelligent agent selects actions from its percepts and knowledge to achieve goals; a rational agent chooses actions expected to maximize its performance measure.",
+            [
+                "Percepts provide the information the agent uses to decide.",
+                "The agent function maps percept sequences to actions, which actuators carry out.",
+                "Rational action is judged against a performance measure and the information available to the agent.",
+            ],
+            "",
+        )
+    return _fallback_exam_content("definition", active_id, "")
 
 
 FALLBACK_EASY_EXPLANATIONS = {
@@ -699,6 +766,7 @@ def chat_turn(req: ChatRequest):
     history = req.history[-4:]
     style = _explanation_style(req.message)
     contextual_followup = _is_contextual_followup(req.message, history)
+    definition_followup = bool(history and re.search(r"\b(?:definition|defination)\b", req.message, re.IGNORECASE))
     is_problem_turn = _is_problem_solving_turn(req.message) or _is_jailbreak_request(req.message)
     is_conceptual_explanation = (
         _is_conceptual_explanation(req.message)
@@ -739,21 +807,53 @@ def chat_turn(req: ChatRequest):
 
     # 5. OpenAI Structured Output Inference
     fallback_reason = None
+    used_model = OPENAI_MODEL
     try:
         if client is None:
             raise RuntimeError("OpenAI client is unavailable because OPENAI_API_KEY was not initialized")
-        completion = client.beta.chat.completions.parse(
-            model=OPENAI_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": req.message},
-            ],
-            response_format=TutorStructuredOutput,
-            temperature=0.3,
-        )
-        parsed: TutorStructuredOutput | None = completion.choices[0].message.parsed
-        if parsed is None:
-            raise ValueError("OpenAI returned no structured tutor response")
+        request_messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": req.message},
+        ]
+
+        def request_model(model_name: str):
+            result = client.beta.chat.completions.parse(
+                model=model_name,
+                messages=request_messages,
+                response_format=TutorStructuredOutput,
+                temperature=0.3,
+            )
+            result_parsed = result.choices[0].message.parsed
+            if result_parsed is None:
+                raise ValueError(f"{model_name} returned no structured tutor response")
+            return result, result_parsed
+
+        try:
+            completion, parsed = request_model(OPENAI_MODEL)
+        except OpenAIError as primary_error:
+            if not _is_gemini_transient_error(primary_error):
+                raise
+            last_retry_error = primary_error
+            for backup_model in LLM_FALLBACK_MODELS:
+                if backup_model == OPENAI_MODEL:
+                    continue
+                logging.warning(
+                    "Gemini primary model %s failed transiently (%s); retrying with %s.",
+                    OPENAI_MODEL,
+                    _openai_error_code(primary_error),
+                    backup_model,
+                )
+                try:
+                    completion, parsed = request_model(backup_model)
+                    used_model = backup_model
+                    break
+                except OpenAIError as retry_error:
+                    last_retry_error = retry_error
+                    if _is_gemini_transient_error(retry_error):
+                        continue
+                    raise
+            else:
+                raise last_retry_error
         prompt_tokens = completion.usage.prompt_tokens if completion.usage else 0
         used_fallback = False
     except (OpenAIError, ValueError, RuntimeError) as exc:
@@ -772,6 +872,7 @@ def chat_turn(req: ChatRequest):
         )
         prompt_tokens = max(1, math.ceil((len(system_prompt.encode("utf-8")) + len(req.message.encode("utf-8"))) / 4))
         used_fallback = True
+        used_model = "deterministic_tutor_fallback"
     t_post_llm = time.perf_counter()
     if is_conceptual_explanation:
         local_content = deterministic_tutor_fallback(
@@ -787,12 +888,14 @@ def chat_turn(req: ChatRequest):
             for point in parsed.key_exam_points
             if _clean_student_prose(point)
         ]
+        point_limit = 6 if style == "detailed_exam" else 4
         for point in local_content.key_exam_points:
-            if len(key_exam_points) >= 3:
+            target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
+            if len(key_exam_points) >= target_points:
                 break
             if point not in key_exam_points:
                 key_exam_points.append(point)
-        key_exam_points = key_exam_points[:4]
+        key_exam_points = key_exam_points[:point_limit]
         concrete_example = _clean_student_prose(parsed.concrete_example) or local_content.concrete_example
         style_response = _strip_raw_italics(parsed.style_response).strip() or local_content.style_response
         socratic_question = _one_question(
@@ -802,15 +905,23 @@ def chat_turn(req: ChatRequest):
                 f"Can you apply {CURRICULUM[active_id]['title']} to a concrete example?",
             ),
         )
-        if style in {"easy_simple", "analogy", "step_by_step", "comparison"}:
+        if definition_followup:
+            core_definition, key_exam_points, _ = _definition_followup_content(active_id)
+            reply_text = (
+                f"**VTU Exam Definition:**\n{core_definition}\n\n"
+                "**Key Takeaways:**\n"
+                + "\n".join(f"- {point}" for point in key_exam_points[:3])
+                + f"\n\n**Quick Check:**\n{socratic_question}"
+            ).strip()
+        elif style in {"easy_simple", "analogy", "step_by_step", "comparison"}:
             reply_text = f"{style_response}\n\n**Quick Check:**\n{socratic_question}".strip()
         else:
             reply_text = (
-                f"**Core Definition:**\n{core_definition}\n\n"
-                "**Key Exam Points:**\n"
+                f"**In Simple Words (The Big Picture):**\n{core_definition}\n\n"
+                "**Key Ideas to Remember:**\n"
                 + "\n".join(f"- {point}" for point in key_exam_points)
-                + f"\n\n**Concrete Example:**\n{concrete_example}"
-                + f"\n\n**Quick Check:**\n{socratic_question}"
+                + f"\n\n**Real-World Example:**\n{concrete_example}"
+                + f"\n\n**Your Turn (Quick Check):**\n{socratic_question}"
             ).strip()
     else:
         reply_text = parsed.socratic_reply.strip()
@@ -888,6 +999,7 @@ def chat_turn(req: ChatRequest):
     return {
         "reply": reply_text,
         "response_mode": "local_fallback" if used_fallback else "openai",
+        "used_model": used_model,
         "fallback_reason": fallback_reason,
         "active_node": dag_doc["active_node"],
         "cli_score": cli_score,
