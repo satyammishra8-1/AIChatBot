@@ -10,8 +10,12 @@ import {
   PanelRightOpen,
   PanelRightClose,
   FileUp,
+  Mic,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import DagGraph from "./DagGraph";
+import "./App.css";
 
 function renderInlineMarkdown(text, keyPrefix) {
   return text.split(/(\*\*[^*]+\*\*)/g).map((part, index) => {
@@ -96,10 +100,10 @@ function TelemetryComparisonBars({ telemetry }) {
       </div>
 
       <div style={{ color: "#7dd3fc", fontSize: "11px", fontWeight: 800, letterSpacing: "0.02em", marginTop: "2px" }}>Processing Load (Tokens / Turn)</div>
-      <div style={{ color: "#94a3b8", fontSize: "9px", lineHeight: 1.4, marginTop: "-8px" }}>Normal AI sends the entire syllabus + chat history every turn; COGNIGRAPH-AI sends only 1 active topic + 4 recent messages.</div>
+      <div style={{ color: "#94a3b8", fontSize: "9px", lineHeight: 1.4, marginTop: "-8px" }}>Estimated from live prompt sizes: full syllabus + chat history versus the bounded active topic and recent conversation window.</div>
       <div style={{ display: "grid", gap: "8px", marginTop: "-7px" }}>
-        <ComparisonBar label="Full Syllabus Baseline" value={`${formatTokens(baselineTokens)} tokens`} widthPct={baselineTokens ? 100 : 0} color="#f97316" />
-        <ComparisonBar label="COGNIGRAPH-AI O(1) Graph" value={`${formatTokens(graphTokens)} tokens`} widthPct={tokenRatio} color="#22c55e" />
+        <ComparisonBar label="Full Syllabus Baseline" value={`${formatTokens(baselineTokens)} tokens`} widthPct={baselineTokens ? 100 : 0} color="#f97316" note="typically 191k+" />
+        <ComparisonBar label="COGNIGRAPH-AI O(1) DAG" value={`${formatTokens(graphTokens)} tokens`} widthPct={tokenRatio} color="#22c55e" note="typically ~1.2k" />
       </div>
       <div style={{ color: "#94a3b8", fontSize: "9px", lineHeight: 1.4 }}>Shorter prompts also reduce the KV-cache memory footprint during inference.</div>
     </div>
@@ -109,7 +113,7 @@ function TelemetryComparisonBars({ telemetry }) {
 function BenchmarkSparkline({ logs, onExport, telemetry }) {
   const width = 430;
   const height = 188;
-  const plot = { left: 42, right: 412, top: 22, bottom: 142 };
+  const plot = { left: 50, right: 412, top: 22, bottom: 142 };
   const chartData = logs.slice(-8).map((entry, index) => {
     const turn = Number(entry.turn_number) || index + 1;
     const fullContextTokens = Math.max(1, Number(entry.baseline_est_tokens) || 0);
@@ -168,13 +172,15 @@ function BenchmarkSparkline({ logs, onExport, telemetry }) {
                 <text x={xFor(entry.turn)} y={plot.bottom + 15} textAnchor="middle" fill="#94a3b8" fontSize="7">Turn {entry.turn}</text>
               </g>
             ))}
-            {mid && chartData.length > 1 && <g>
-              <rect x={plot.left + 95} y={plot.top + 28} width="174" height="17" rx="8" fill="#1e1b4b" stroke="#7c3aed" strokeOpacity="0.7" />
-              <text x={plot.left + 182} y={plot.top + 39.5} textAnchor="middle" fill="#ddd6fe" fontSize="8" fontWeight="700">{currentSavings}% Congestion &amp; Memory Saved</text>
+            {mid && <g>
+              <rect x={plot.left + 91} y={plot.top + 28} width="190" height="17" rx="8" fill="#1e1b4b" stroke="#7c3aed" strokeOpacity="0.7" />
+              <text x={plot.left + 186} y={plot.top + 39.5} textAnchor="middle" fill="#ddd6fe" fontSize="8" fontWeight="700">{currentSavings >= 99 ? "99%+" : `${currentSavings}%`} Congestion &amp; Memory Saved</text>
             </g>}
             <text x={plot.right - 2} y={Math.max(plot.top + 8, yFor(chartData[chartData.length - 1].normal) - 5)} textAnchor="end" fill="#fdba74" fontSize="7" fontWeight="700">Normal AI O(N)</text>
             <text x={plot.right - 2} y={Math.min(plot.bottom - 3, yFor(chartData[chartData.length - 1].cogni) - 5)} textAnchor="end" fill="#6ee7b7" fontSize="7" fontWeight="700">COGNIGRAPH O(1)</text>
             <line x1={plot.left} x2={plot.right} y1={plot.bottom} y2={plot.bottom} stroke="#475569" />
+            <text x={(plot.left + plot.right) / 2} y={height - 3} textAnchor="middle" fill="#94a3b8" fontSize="8">Turn</text>
+            <text x="10" y={(plot.top + plot.bottom) / 2} textAnchor="middle" fill="#94a3b8" fontSize="8" transform={`rotate(-90 10 ${(plot.top + plot.bottom) / 2})`}>Tokens per turn</text>
           </svg>
           <div style={{ display: "grid", gap: "5px", color: "#cbd5e1", fontSize: "9px", lineHeight: 1.35, marginTop: "4px" }}>
             <span><i style={{ display: "inline-block", width: "15px", borderTop: "2px dashed #f97316", margin: "0 6px 3px 0" }} />Normal AI Chatbot (Grows O(N) Every Turn)</span>
@@ -212,7 +218,7 @@ function TelemetryComparisonTable({ telemetry }) {
 }
 
 function exportBenchmarkCsv(logs) {
-  const header = ["turn_number", "prompt_tokens", "baseline_est_tokens", "standard_rag_tokens", "network_normal_kb", "network_cognigraph_kb", "network_saved_pct", "token_savings_pct", "cli_score", "cpu_overhead_ms"];
+  const header = ["turn_number", "prompt_tokens", "baseline_est_tokens", "payload_bytes", "standard_rag_tokens", "network_normal_kb", "network_cognigraph_kb", "network_saved_pct", "token_savings_pct", "cli_score", "cpu_overhead_ms"];
   const rows = logs.map((entry, index) => {
     const turn = Math.max(1, Number(entry.turn_number) || index + 1);
     const baselineTokens = Math.max(0, Number(entry.baseline_est_tokens) || 0);
@@ -224,6 +230,7 @@ function exportBenchmarkCsv(logs) {
       entry.turn_number ?? index + 1,
       promptTokens,
       baselineTokens,
+      cogniBytes,
       baselineTokens * turn,
       (normalBytes / 1024).toFixed(1),
       (cogniBytes / 1024).toFixed(1),
@@ -251,6 +258,12 @@ export default function App() {
     },
   ]);
   const [input, setInput] = useState("");
+  const [language, setLanguage] = useState("en");
+  const [voiceReply, setVoiceReply] = useState(false);
+  const [speakingMessage, setSpeakingMessage] = useState(null);
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef(null);
+  const recognitionTextRef = useRef("");
   const [loading, setLoading] = useState(false);
   const [nodes, setNodes] = useState({});
   const [activeNode, setActiveNode] = useState("M3_ASTAR");
@@ -279,6 +292,90 @@ export default function App() {
     token_savings_pct: 0,
     cpu_overhead_ms: 0,
   });
+
+  const speechLocale = (code) => {
+    if (code === "auto") {
+      const browserLocale = navigator.language?.toLowerCase();
+      const supported = ["kn-IN", "hi-IN", "ta-IN", "te-IN", "en-IN"];
+      return supported.find((locale) => locale.toLowerCase() === browserLocale)
+        || supported.find((locale) => locale.slice(0, 2).toLowerCase() === browserLocale?.slice(0, 2))
+        || "en-IN";
+    }
+    return ({ kn: "kn-IN", hi: "hi-IN", ta: "ta-IN", te: "te-IN", en: "en-IN" })[code] || "en-IN";
+  };
+
+  const toggleListening = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) {
+      setUploadStatus("Speech recognition is not available in this browser.");
+      return;
+    }
+    const recognition = new Recognition();
+    recognition.lang = speechLocale(language);
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognitionRef.current = recognition;
+    recognitionTextRef.current = "";
+    firstKeystrokeRef.current = Date.now();
+    recognition.onstart = () => setListening(true);
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results).map((result) => result[0]?.transcript || "").join("");
+      setInput(transcript);
+      recognitionTextRef.current = transcript;
+      setDwellMs(Date.now() - (firstKeystrokeRef.current || Date.now()));
+    };
+    recognition.onerror = () => setListening(false);
+    recognition.onend = () => {
+      setListening(false);
+      const transcript = recognitionTextRef.current.trim();
+      if (transcript) sendMessage(transcript);
+    };
+    recognition.start();
+  };
+
+  const stopSpeaking = () => {
+    window.speechSynthesis?.cancel();
+    setSpeakingMessage(null);
+  };
+
+  const speakMessage = (messageIndex, text, responseLanguage = language) => {
+    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
+    if (speakingMessage === messageIndex) {
+      stopSpeaking();
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const plainText = (text || "")
+      .replace(/\*\*/g, "")
+      .replace(/^\s*#{1,6}\s*/gm, "")
+      .replace(/^\s*[-*]\s+/gm, "")
+      .replace(/[`_]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const sentences = plainText.match(/[^.!?।]+[.!?।]?/g)?.map((part) => part.trim()).filter(Boolean) || [plainText];
+    const voices = window.speechSynthesis.getVoices();
+    const locale = speechLocale(responseLanguage);
+    const voice = voices.find((candidate) => candidate.lang?.toLowerCase() === locale.toLowerCase())
+      || voices.find((candidate) => candidate.lang?.toLowerCase().startsWith(locale.slice(0, 2)))
+      || null;
+    setSpeakingMessage(messageIndex);
+    sentences.forEach((sentence, index) => {
+      const utterance = new SpeechSynthesisUtterance(sentence);
+      utterance.lang = locale;
+      if (voice) utterance.voice = voice;
+      utterance.onend = () => {
+        if (index === sentences.length - 1) setSpeakingMessage(null);
+      };
+      utterance.onerror = () => {
+        if (index === sentences.length - 1) setSpeakingMessage(null);
+      };
+      window.speechSynthesis.speak(utterance);
+    });
+  };
 
   // Load initial 15-node DAG on mount
   useEffect(() => {
@@ -358,6 +455,11 @@ export default function App() {
     return () => clearInterval(interval);
   }, [input]);
 
+  useEffect(() => () => {
+    recognitionRef.current?.stop();
+    window.speechSynthesis?.cancel();
+  }, []);
+
   const handleKeyDown = (e) => {
     if (!firstKeystrokeRef.current && e.key.length === 1) {
       firstKeystrokeRef.current = Date.now();
@@ -401,6 +503,7 @@ export default function App() {
           dwell_ms: finalDwell,
           backspace_count: backspaceCount,
           turn_number: turnNumber,
+          language,
         }),
       });
       const data = await res.json();
@@ -428,6 +531,7 @@ export default function App() {
         {
           role: "assistant",
           text: data.reply,
+          language: data.language || language,
           meta: {
             cli_score: data.cli_score,
             cli_state: data.cli_state,
@@ -438,6 +542,7 @@ export default function App() {
           },
         },
       ]);
+      if (voiceReply) speakMessage(messages.length + 1, data.reply, data.language || language);
     } catch (err) {
       setMessages((prev) => [
         ...prev,
@@ -554,18 +659,6 @@ export default function App() {
           <div>
             <div style={{ fontWeight: 700, fontSize: "16px" }}>
               COGNIGRAPH-AI{" "}
-              <span
-                style={{
-                  fontSize: "11px",
-                  background: "#1e293b",
-                  color: "#38bdf8",
-                  padding: "2px 8px",
-                  borderRadius: "999px",
-                  marginLeft: "6px",
-                }}
-              >
-                VTU BCS515B • Patent Prototype
-              </span>
             </div>
             <div style={{ fontSize: "11px", color: "#94a3b8" }}>
               15-Node Prerequisite DAG + Cognitive Load Telemetry + Deterministic Leak Guardrail
@@ -590,7 +683,7 @@ export default function App() {
           </span>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+        <div className="header-actions">
           <button
             type="button"
             onClick={() => setUploadOpen((open) => !open)}
@@ -648,6 +741,38 @@ export default function App() {
         >
           <RotateCcw size={14} /> Reset DAG
           </button>
+          <label style={{ display: "flex", alignItems: "center", gap: "6px", color: "#cbd5e1", fontSize: "12px" }}>
+            <span className="sr-only">Response language</span>
+            <select
+              aria-label="Response language"
+              value={language}
+              onChange={(event) => setLanguage(event.target.value)}
+              style={{
+                background: "#1e293b",
+                color: "#e2e8f0",
+                border: "1px solid #334155",
+                borderRadius: "8px",
+                padding: "7px 9px",
+                fontSize: "12px",
+              }}
+            >
+              <option value="auto">Auto detect</option>
+              <option value="en">English</option>
+              <option value="kn">ಕನ್ನಡ (Kannada)</option>
+              <option value="hi">हिन्दी (Hindi)</option>
+              <option value="ta">தமிழ் (Tamil)</option>
+              <option value="te">తెలుగు (Telugu)</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            aria-pressed={voiceReply}
+            onClick={() => {
+              if (voiceReply) stopSpeaking();
+              setVoiceReply((enabled) => !enabled);
+            }}
+            style={{ background: voiceReply ? "#064e3b" : "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: "8px", padding: "6px 9px", cursor: "pointer", fontSize: "12px" }}
+          >Voice Reply: {voiceReply ? "ON" : "OFF"}</button>
         </div>
       </header>
 
@@ -836,6 +961,18 @@ export default function App() {
               >
                 {m.role === "assistant" ? renderAssistantMarkdown(m.text) : <div>{m.text}</div>}
 
+                {m.role === "assistant" && (
+                  <button
+                    type="button"
+                    onClick={() => speakMessage(idx, m.text, m.language || language)}
+                    aria-label={speakingMessage === idx ? "Stop spoken reply" : "Listen to reply"}
+                    style={{ display: "inline-flex", alignItems: "center", gap: "5px", marginTop: "5px", background: "#0f172a", color: "#cbd5e1", border: "1px solid #334155", borderRadius: "6px", padding: "4px 7px", cursor: "pointer", fontSize: "11px" }}
+                  >
+                    {speakingMessage === idx ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                    {speakingMessage === idx ? "Stop" : "Listen"}
+                  </button>
+                )}
+
                 {m.meta && (
                   <div
                     style={{
@@ -978,12 +1115,21 @@ export default function App() {
               borderTop: "1px solid #1e293b",
             }}
           >
+            <button
+              type="button"
+              onClick={toggleListening}
+              aria-label={listening ? "Stop microphone" : "Start microphone"}
+              aria-pressed={listening}
+              style={{ background: listening ? "#7f1d1d" : "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: "8px", padding: "0 12px", cursor: "pointer" }}
+            ><Mic size={16} /></button>
             <input
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Type your reasoning (dwell latency & backspaces tracked live)..."
+              placeholder={language === "en"
+                ? "Ask a concept or type your reasoning (dwell latency & backspaces tracked live)..."
+                : `Ask a concept or type your reasoning (${({ auto: "auto-detected language", kn: "Kannada", hi: "Hindi", ta: "Tamil", te: "Telugu" })[language]} + English terms supported)...`}
               style={{
                 flex: 1,
                 background: "#020617",

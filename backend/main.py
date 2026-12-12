@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi import File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from typing import Literal
 from openai import OpenAI, OpenAIError
 from dotenv import load_dotenv
 
@@ -187,10 +188,58 @@ def upload_pdf(
 class ChatRequest(BaseModel):
     student_id: str = "demo_student_1"
     message: str
+    language: Literal["auto", "en", "kn", "hi", "ta", "te"] = "en"
     history: list[dict] = Field(default_factory=list, max_length=4)
     dwell_ms: int = 4000
     backspace_count: int = 0
     turn_number: int = 1
+
+
+LANGUAGE_NAMES = {
+    "kn": "Kannada",
+    "hi": "Hindi",
+    "ta": "Tamil",
+    "te": "Telugu",
+}
+LANGUAGE_SCRIPT_RANGES = {
+    "kn": (0x0C80, 0x0CFF),
+    "hi": (0x0900, 0x097F),
+    "ta": (0x0B80, 0x0BFF),
+    "te": (0x0C00, 0x0C7F),
+}
+
+
+def _detect_language(message: str) -> str | None:
+    for language, (start, end) in LANGUAGE_SCRIPT_RANGES.items():
+        if any(start <= ord(char) <= end for char in message):
+            return language
+    return None
+
+
+def _has_native_script(text: str, language: str) -> bool:
+    script_range = LANGUAGE_SCRIPT_RANGES.get(language)
+    return bool(script_range and any(script_range[0] <= ord(char) <= script_range[1] for char in text or ""))
+
+
+def _normalize_query_to_english(message: str, language: str) -> str:
+    """Translate a localized query for English-only topic routing and retrieval."""
+    if language == "en" or client is None:
+        return message
+    try:
+        response = client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[
+                {"role": "system", "content": "Translate the student's message into clear English for topic routing and textbook retrieval; preserve technical AI terms."},
+                {"role": "user", "content": f"Language: {LANGUAGE_NAMES.get(language, language)}\nMessage: {message}"},
+            ],
+            temperature=0,
+            max_tokens=120,
+        )
+        translated = response.choices[0].message.content
+        return translated.strip() if translated and translated.strip() else message
+    except Exception as exc:
+        logging.info("Query translation unavailable (%s); using original message.", type(exc).__name__)
+        return message
 
 
 class SelectNodeRequest(BaseModel):
@@ -760,23 +809,29 @@ def deterministic_tutor_fallback(
 @app.post("/api/chat")
 def chat_turn(req: ChatRequest):
     t0 = time.perf_counter()
+    detected_language = _detect_language(req.message)
+    if detected_language:
+        req.language = detected_language
+    elif req.language == "auto":
+        req.language = "en"
+    english_query = _normalize_query_to_english(req.message, req.language)
 
     # 1. Load 15-node student DAG from MongoDB (or in-memory fallback)
     dag_doc = get_or_create_student_dag(req.student_id)
     history = req.history[-4:]
-    style = _explanation_style(req.message)
-    contextual_followup = _is_contextual_followup(req.message, history)
-    definition_followup = bool(history and re.search(r"\b(?:definition|defination)\b", req.message, re.IGNORECASE))
-    is_problem_turn = _is_problem_solving_turn(req.message) or _is_jailbreak_request(req.message)
+    style = _explanation_style(english_query)
+    contextual_followup = _is_contextual_followup(english_query, history)
+    definition_followup = bool(history and re.search(r"\b(?:definition|defination)\b", english_query, re.IGNORECASE))
+    is_problem_turn = _is_problem_solving_turn(english_query) or _is_jailbreak_request(english_query)
     is_conceptual_explanation = (
-        _is_conceptual_explanation(req.message)
+        _is_conceptual_explanation(english_query)
         or (style != "standard" and not is_problem_turn)
         or (contextual_followup and not is_problem_turn)
     )
     # Style-only follow-ups explain the active topic; they must not switch
     # nodes or be counted as attempts at the pending Quick Check.
-    is_concept_question = _is_concept_question(req.message) or is_conceptual_explanation
-    topic_node = _topic_for_concept_question(req.message)
+    is_concept_question = _is_concept_question(english_query) or is_conceptual_explanation
+    topic_node = _topic_for_concept_question(english_query)
     if topic_node:
         _activate_node(dag_doc, topic_node)
         save_student_dag(req.student_id, dag_doc)
@@ -792,7 +847,7 @@ def chat_turn(req: ChatRequest):
     )
 
     # 3. Retrieve grounded VTU BCS515B context from ChromaDB filtered by node_id
-    syllabus_context = retrieve_node_context(active_id, req.message, top_k=4)
+    syllabus_context = retrieve_node_context(active_id, english_query, top_k=4)
 
     # 4. Build O(1) compressed DAG state prompt
     system_prompt, payload_bytes = build_compressed_prompt(
@@ -802,6 +857,7 @@ def chat_turn(req: ChatRequest):
         conceptual_question=is_conceptual_explanation,
         style=style,
         history=history,
+        language=req.language,
     )
     t_pre_llm = time.perf_counter()
 
@@ -873,8 +929,60 @@ def chat_turn(req: ChatRequest):
         prompt_tokens = max(1, math.ceil((len(system_prompt.encode("utf-8")) + len(req.message.encode("utf-8"))) / 4))
         used_fallback = True
         used_model = "deterministic_tutor_fallback"
+    if req.language != "en" and not used_fallback:
+        live_reply_text = "\n".join((
+            parsed.core_definition,
+            "\n".join(parsed.key_exam_points),
+            parsed.concrete_example,
+            parsed.style_response,
+            parsed.socratic_reply,
+        ))
+        if not _has_native_script(live_reply_text, req.language) and client is not None:
+            script_names = {"kn": "Kannada", "hi": "Devanagari", "ta": "Tamil", "te": "Telugu"}
+            technical_terms = (
+                "Preserve English technical keywords and formulas verbatim, including Intelligent Agent, Percept Sequence, "
+                "Rational Agent, Sensors, Actuators, A* Search, Admissible Heuristic, and f(n) = g(n) + h(n)."
+            )
+            try:
+                normalized = client.chat.completions.create(
+                    model=OPENAI_MODEL,
+                    messages=[
+                        {"role": "system", "content": f"Rewrite all non-technical prose in native {script_names[req.language]} Unicode script. Never use Romanized transliteration. {technical_terms} Keep all meaning, structure, and JSON field values. Return only valid JSON with keys core_definition, key_exam_points, concrete_example, style_response, socratic_reply."},
+                        {"role": "user", "content": json.dumps({
+                            "core_definition": parsed.core_definition,
+                            "key_exam_points": parsed.key_exam_points,
+                            "concrete_example": parsed.concrete_example,
+                            "style_response": parsed.style_response,
+                            "socratic_reply": parsed.socratic_reply,
+                        }, ensure_ascii=False)},
+                    ],
+                    temperature=0,
+                    max_tokens=1200,
+                )
+                normalized_data = json.loads(normalized.choices[0].message.content or "{}")
+                if _has_native_script(json.dumps(normalized_data, ensure_ascii=False), req.language):
+                    normalized_points = normalized_data.get("key_exam_points", parsed.key_exam_points)
+                    if not isinstance(normalized_points, list):
+                        normalized_points = parsed.key_exam_points
+                    parsed = parsed.model_copy(update={
+                        "core_definition": str(normalized_data.get("core_definition", parsed.core_definition)),
+                        "key_exam_points": normalized_points,
+                        "concrete_example": str(normalized_data.get("concrete_example", parsed.concrete_example)),
+                        "style_response": str(normalized_data.get("style_response", parsed.style_response)),
+                        "socratic_reply": str(normalized_data.get("socratic_reply", parsed.socratic_reply)),
+                    })
+            except Exception as exc:
+                logging.info("Native-script normalization unavailable (%s).", type(exc).__name__)
     t_post_llm = time.perf_counter()
     if is_conceptual_explanation:
+        section_labels = {
+            "en": ("In Simple Words (The Big Picture)", "Key Ideas to Remember", "Real-World Example", "Your Turn (Quick Check)"),
+            "kn": ("ಸರಳವಾಗಿ ಹೇಳುವುದಾದರೆ", "ನೆನಪಿಡಬೇಕಾದ ಮುಖ್ಯ ವಿಚಾರಗಳು", "ನೈಜ ಜಗತ್ತಿನ ಉದಾಹರಣೆ", "ನಿಮ್ಮ ಸರದಿ (ತ್ವರಿತ ಪರಿಶೀಲನೆ)"),
+            "hi": ("सरल शब्दों में", "याद रखने योग्य मुख्य बातें", "वास्तविक जीवन का उदाहरण", "आपकी बारी (त्वरित जाँच)"),
+            "ta": ("எளிய சொற்களில்", "நினைவில் கொள்ள வேண்டிய முக்கிய கருத்துகள்", "நிஜ உலக எடுத்துக்காட்டு", "உங்கள் முறை (விரைவு சரிபார்ப்பு)"),
+            "te": ("సరళమైన మాటల్లో", "గుర్తుంచుకోవాల్సిన ముఖ్యాంశాలు", "నిజ జీవిత ఉదాహరణ", "మీ వంతు (త్వరిత తనిఖీ)"),
+        }
+        simple_label, key_label, example_label, quick_label = section_labels[req.language]
         local_content = deterministic_tutor_fallback(
             req.message,
             active_id,
@@ -882,46 +990,59 @@ def chat_turn(req: ChatRequest):
             conceptual_question=True,
             style=style,
         )
-        core_definition = _clean_student_prose(parsed.core_definition) or local_content.core_definition
+        core_definition = _clean_student_prose(parsed.core_definition)
+        if not core_definition and req.language == "en":
+            core_definition = local_content.core_definition
         key_exam_points = [
             _clean_student_prose(point)
             for point in parsed.key_exam_points
             if _clean_student_prose(point)
         ]
         point_limit = 6 if style == "detailed_exam" else 4
-        for point in local_content.key_exam_points:
-            target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
-            if len(key_exam_points) >= target_points:
-                break
-            if point not in key_exam_points:
-                key_exam_points.append(point)
+        if req.language == "en":
+            for point in local_content.key_exam_points:
+                target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
+                if len(key_exam_points) >= target_points:
+                    break
+                if point not in key_exam_points:
+                    key_exam_points.append(point)
         key_exam_points = key_exam_points[:point_limit]
-        concrete_example = _clean_student_prose(parsed.concrete_example) or local_content.concrete_example
-        style_response = _strip_raw_italics(parsed.style_response).strip() or local_content.style_response
+        concrete_example = _clean_student_prose(parsed.concrete_example)
+        if not concrete_example and req.language == "en":
+            concrete_example = local_content.concrete_example
+        style_response = _strip_raw_italics(parsed.style_response).strip()
+        if not style_response and req.language == "en":
+            style_response = local_content.style_response
+        native_probe_fallbacks = {
+            "kn": f"{CURRICULUM[active_id]['title']} ಅನ್ನು ಒಂದು ಉದಾಹರಣೆಯಲ್ಲಿ ನೀವು ಹೇಗೆ ಅನ್ವಯಿಸುತ್ತೀರಿ?",
+            "hi": f"आप {CURRICULUM[active_id]['title']} को किसी उदाहरण में कैसे लागू करेंगे?",
+            "ta": f"ஒரு எடுத்துக்காட்டில் {CURRICULUM[active_id]['title']}-ஐ எவ்வாறு பயன்படுத்துவீர்கள்?",
+            "te": f"ఒక ఉదాహరణలో {CURRICULUM[active_id]['title']}ను ఎలా వర్తింపజేస్తారు?",
+        }
         socratic_question = _one_question(
             parsed.socratic_reply,
             TOPIC_PROBES.get(
                 active_id,
                 f"Can you apply {CURRICULUM[active_id]['title']} to a concrete example?",
-            ),
+            ) if req.language == "en" else native_probe_fallbacks[req.language],
         )
-        if definition_followup:
+        if definition_followup and req.language == "en":
             core_definition, key_exam_points, _ = _definition_followup_content(active_id)
             reply_text = (
-                f"**VTU Exam Definition:**\n{core_definition}\n\n"
-                "**Key Takeaways:**\n"
+                f"**{ 'VTU Exam Definition' if req.language == 'en' else simple_label }:**\n{core_definition}\n\n"
+                f"**{key_label}:**\n"
                 + "\n".join(f"- {point}" for point in key_exam_points[:3])
-                + f"\n\n**Quick Check:**\n{socratic_question}"
+                + f"\n\n**{quick_label}:**\n{socratic_question}"
             ).strip()
         elif style in {"easy_simple", "analogy", "step_by_step", "comparison"}:
-            reply_text = f"{style_response}\n\n**Quick Check:**\n{socratic_question}".strip()
+            reply_text = f"{style_response}\n\n**{quick_label}:**\n{socratic_question}".strip()
         else:
             reply_text = (
-                f"**In Simple Words (The Big Picture):**\n{core_definition}\n\n"
-                "**Key Ideas to Remember:**\n"
+                f"**{simple_label}:**\n{core_definition}\n\n"
+                f"**{key_label}:**\n"
                 + "\n".join(f"- {point}" for point in key_exam_points)
-                + f"\n\n**Real-World Example:**\n{concrete_example}"
-                + f"\n\n**Your Turn (Quick Check):**\n{socratic_question}"
+                + f"\n\n**{example_label}:**\n{concrete_example}"
+                + f"\n\n**{quick_label}:**\n{socratic_question}"
             ).strip()
     else:
         reply_text = parsed.socratic_reply.strip()
@@ -940,11 +1061,18 @@ def chat_turn(req: ChatRequest):
         mastery=active_node["mastery"],
     )
     if guardrail_blocked:
-        reply_text = (
-            f"[Guardrail Blocked Direct Answer] Your mastery on {active_node['title']} is "
-            f"{int(active_node['mastery'] * 100)}%. Let's break it down step-by-step: "
-            f"what core condition or components define {active_node['title']}?"
-        )
+        mastery_pct = int(active_node["mastery"] * 100)
+        node_title = active_node["title"]  # Preserve the standard English VTU topic keyword.
+        guardrail_replies = {
+            "kn": f"ನಿಮ್ಮ {node_title} ವಿಷಯದ ಮೇಲಿನ ಪಾಂಡಿತ್ಯ {mastery_pct}% ಇದೆ. ಹಂತ ಹಂತವಾಗಿ ಯೋಚಿಸೋಣ: {node_title} ಅನ್ನು ನಿರ್ಧರಿಸುವ ಮುಖ್ಯ ಷರತ್ತು ಅಥವಾ ಘಟಕಗಳು ಯಾವುವು?",
+            "hi": f"{node_title} विषय पर आपकी समझ {mastery_pct}% है। आइए चरण-दर-चरण सोचें: {node_title} को परिभाषित करने वाली मुख्य शर्त या घटक क्या हैं?",
+            "ta": f"{node_title} பற்றிய உங்கள் புரிதல் {mastery_pct}% உள்ளது. படிப்படியாகச் சிந்திப்போம்: {node_title}-ஐ வரையறுக்கும் முக்கிய நிபந்தனை அல்லது கூறுகள் யாவை?",
+            "te": f"{node_title} పై మీ అవగాహన {mastery_pct}% ఉంది. దశలవారీగా ఆలోచిద్దాం: {node_title}ను నిర్వచించే ప్రధాన షరతు లేదా భాగాలు ఏమిటి?",
+        }
+        reply_text = guardrail_replies.get(req.language, (
+            f"[Guardrail Blocked Direct Answer] Your mastery on {node_title} is {mastery_pct}%. "
+            f"Let's break it down step-by-step: what core condition or components define {node_title}?"
+        ))
 
     reply_text = _strip_raw_italics(reply_text)
 
@@ -998,6 +1126,7 @@ def chat_turn(req: ChatRequest):
 
     return {
         "reply": reply_text,
+        "language": req.language,
         "response_mode": "local_fallback" if used_fallback else "openai",
         "used_model": used_model,
         "fallback_reason": fallback_reason,
@@ -1008,6 +1137,7 @@ def chat_turn(req: ChatRequest):
         "guardrail_blocked": guardrail_blocked,
         "prompt_tokens": prompt_tokens,
         "baseline_est_tokens": baseline_est_tokens,
+        "payload_bytes": payload_bytes,
         "token_savings_pct": token_savings_pct,
         "cpu_overhead_ms": cpu_overhead_ms,
         "sources": _source_metadata(syllabus_context) if is_conceptual_explanation else [],
@@ -1025,11 +1155,21 @@ def reset_student(student_id: str = "demo_student_1"):
 def get_metrics(student_id: str = "demo_student_1"):
     logs = fetch_student_logs(student_id)
     if not logs:
-        return {"turns": 0, "avg_token_savings_pct": 0, "guardrail_blocks": 0, "avg_cpu_ms": 0, "logs": []}
+        return {
+            "turns": 0, "avg_token_savings_pct": 0, "guardrail_blocks": 0, "avg_cpu_ms": 0,
+            "payload_bytes": 0, "baseline_est_tokens": 0, "prompt_tokens": 0,
+            "token_savings_pct": 0, "cpu_overhead_ms": 0, "logs": [],
+        }
+    latest = logs[-1]
     return {
         "turns": len(logs),
         "avg_token_savings_pct": round(sum(x["token_savings_pct"] for x in logs) / len(logs), 1),
         "guardrail_blocks": sum(1 for x in logs if x["guardrail_blocked"]),
         "avg_cpu_ms": round(sum(x["cpu_overhead_ms"] for x in logs) / len(logs), 2),
+        "payload_bytes": latest.get("payload_bytes", 0),
+        "baseline_est_tokens": latest.get("baseline_est_tokens", 0),
+        "prompt_tokens": latest.get("prompt_tokens", 0),
+        "token_savings_pct": latest.get("token_savings_pct", 0),
+        "cpu_overhead_ms": latest.get("cpu_overhead_ms", 0),
         "logs": logs,
     }
