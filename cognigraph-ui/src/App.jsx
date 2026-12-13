@@ -62,6 +62,13 @@ function renderAssistantMarkdown(text) {
 
 const API_BASE = "http://127.0.0.1:8000";
 const STUDENT_ID = "rohith_bcs515b";
+const DETECTED_LANGUAGE_LABELS = {
+  en: "English",
+  hi: "\u0939\u093f\u0928\u094d\u0926\u0940 (Hindi)",
+  kn: "\u0c95\u0ca8\u0ccd\u0ca8\u0ca1 (Kannada)",
+  ta: "\u0ba4\u0bae\u0bbf\u0bb4\u0bcd (Tamil)",
+  te: "\u0c24\u0c46\u0c32\u0c41\u0c17\u0c41 (Telugu)",
+};
 
 const formatTokens = (value) => Math.round(Number(value) || 0).toLocaleString();
 
@@ -322,7 +329,7 @@ export default function App() {
       return;
     }
     const recognition = new Recognition();
-    recognition.lang = speechLocale(language);
+    recognition.lang = language === "auto" ? (navigator.language || "en-IN") : speechLocale(language);
     recognition.continuous = false;
     recognition.interimResults = true;
     recognitionRef.current = recognition;
@@ -605,6 +612,7 @@ export default function App() {
           role: "assistant",
           text: data.reply,
           language: data.language || language,
+          autoDetected: language === "auto",
           meta: {
             cli_score: data.cli_score,
             cli_state: data.cli_state,
@@ -1112,6 +1120,15 @@ export default function App() {
                     >
                       CLI {m.meta.cli_score} • {m.meta.cli_state}
                     </span>
+
+                    {m.autoDetected && (
+                      <span
+                        role="status"
+                        style={{ background: "rgba(14, 116, 144, 0.22)", border: "1px solid rgba(34, 211, 238, 0.35)", padding: "2px 8px", borderRadius: "6px", color: "#a5f3fc" }}
+                      >
+                        Detected: {DETECTED_LANGUAGE_LABELS[m.language] || m.language}
+                      </span>
+                    )}
 
                     {m.meta.backtracked && (
                       <span
