@@ -11,8 +11,6 @@ import {
   PanelRightClose,
   FileUp,
   Mic,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import DagGraph from "./DagGraph";
 import "./App.css";
@@ -260,8 +258,17 @@ export default function App() {
   const [input, setInput] = useState("");
   const [language, setLanguage] = useState("en");
   const [voiceReply, setVoiceReply] = useState(false);
-  const [speakingMessage, setSpeakingMessage] = useState(null);
+  const voiceReplyRef = useRef(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState(null);
+  const [audioLoadingId, setAudioLoadingId] = useState(null);
+  const [audioError, setAudioError] = useState("");
+  const audioOperationRef = useRef(0);
+  const audioAbortRef = useRef(null);
+  const activeAudioMessageRef = useRef(null);
+  const audioRef = useRef(null);
+  if (!audioRef.current && typeof Audio !== "undefined") audioRef.current = new Audio();
   const [listening, setListening] = useState(false);
+  const [voiceActivity, setVoiceActivity] = useState(0);
   const recognitionRef = useRef(null);
   const recognitionTextRef = useRef("");
   const [loading, setLoading] = useState(false);
@@ -326,6 +333,7 @@ export default function App() {
       const transcript = Array.from(event.results).map((result) => result[0]?.transcript || "").join("");
       setInput(transcript);
       recognitionTextRef.current = transcript;
+      setVoiceActivity((activity) => activity + 1);
       setDwellMs(Date.now() - (firstKeystrokeRef.current || Date.now()));
     };
     recognition.onerror = () => setListening(false);
@@ -337,44 +345,102 @@ export default function App() {
     recognition.start();
   };
 
-  const stopSpeaking = () => {
-    window.speechSynthesis?.cancel();
-    setSpeakingMessage(null);
+  const stopActiveAudio = (clearError = true) => {
+    audioOperationRef.current += 1;
+    audioAbortRef.current?.abort();
+    audioAbortRef.current = null;
+    activeAudioMessageRef.current = null;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.currentTime = 0;
+      if (audio._objectUrl) URL.revokeObjectURL(audio._objectUrl);
+      audio._objectUrl = null;
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    setSpeakingMsgId(null);
+    setAudioLoadingId(null);
+    if (clearError) setAudioError("");
   };
 
-  const speakMessage = (messageIndex, text, responseLanguage = language) => {
-    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
-    if (speakingMessage === messageIndex) {
-      stopSpeaking();
+  const playMessageAudio = async (msg) => {
+    stopActiveAudio();
+    const requestId = audioOperationRef.current;
+    const msgId = msg.id;
+    const audio = audioRef.current;
+    if (!audio) {
+      setAudioError("Audio playback is not supported in this browser.");
       return;
     }
-    window.speechSynthesis.cancel();
-    const plainText = (text || "")
-      .replace(/\*\*/g, "")
-      .replace(/^\s*#{1,6}\s*/gm, "")
-      .replace(/^\s*[-*]\s+/gm, "")
-      .replace(/[`_]/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    const sentences = plainText.match(/[^.!?।]+[.!?।]?/g)?.map((part) => part.trim()).filter(Boolean) || [plainText];
-    const voices = window.speechSynthesis.getVoices();
-    const locale = speechLocale(responseLanguage);
-    const voice = voices.find((candidate) => candidate.lang?.toLowerCase() === locale.toLowerCase())
-      || voices.find((candidate) => candidate.lang?.toLowerCase().startsWith(locale.slice(0, 2)))
-      || null;
-    setSpeakingMessage(messageIndex);
-    sentences.forEach((sentence, index) => {
-      const utterance = new SpeechSynthesisUtterance(sentence);
-      utterance.lang = locale;
-      if (voice) utterance.voice = voice;
-      utterance.onend = () => {
-        if (index === sentences.length - 1) setSpeakingMessage(null);
+    activeAudioMessageRef.current = msgId;
+    setSpeakingMsgId(msgId);
+    setAudioLoadingId(msgId);
+    const controller = new AbortController();
+    audioAbortRef.current = controller;
+
+    try {
+      const response = await fetch(API_BASE + "/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: msg.text, language: msg.language || language }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        let detail = "Speech generation failed (HTTP " + response.status + ").";
+        try { detail = (await response.json()).detail || detail; } catch { /* response may not be JSON */ }
+        throw new Error(detail);
+      }
+      const blob = await response.blob();
+      if (requestId !== audioOperationRef.current) return;
+      const objectUrl = URL.createObjectURL(blob);
+      audio._objectUrl = objectUrl;
+      audio.onended = () => {
+        if (requestId !== audioOperationRef.current) return;
+        URL.revokeObjectURL(objectUrl);
+        audio._objectUrl = null;
+        audio.removeAttribute("src");
+        audio.load();
+        activeAudioMessageRef.current = null;
+        setSpeakingMsgId(null);
+        setAudioLoadingId(null);
       };
-      utterance.onerror = () => {
-        if (index === sentences.length - 1) setSpeakingMessage(null);
+      audio.onerror = () => {
+        if (requestId !== audioOperationRef.current) return;
+        URL.revokeObjectURL(objectUrl);
+        audio._objectUrl = null;
+        audio.removeAttribute("src");
+        audio.load();
+        activeAudioMessageRef.current = null;
+        setSpeakingMsgId(null);
+        setAudioLoadingId(null);
+        setAudioError("The generated audio could not be played.");
       };
-      window.speechSynthesis.speak(utterance);
-    });
+      audio.src = objectUrl;
+      setAudioLoadingId(null);
+      await audio.play();
+    } catch (error) {
+      if (requestId !== audioOperationRef.current || error.name === "AbortError") return;
+      if (audio._objectUrl) URL.revokeObjectURL(audio._objectUrl);
+      audio._objectUrl = null;
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      activeAudioMessageRef.current = null;
+      setSpeakingMsgId(null);
+      setAudioLoadingId(null);
+      setAudioError(error.message || "Audio playback failed. Please try again.");
+    } finally {
+      if (requestId === audioOperationRef.current) audioAbortRef.current = null;
+    }
+  };
+
+  const toggleSpeakMessage = (msg) => {
+    if (activeAudioMessageRef.current === msg.id) {
+      stopActiveAudio();
+      return;
+    }
+    playMessageAudio(msg);
   };
 
   // Load initial 15-node DAG on mount
@@ -457,7 +523,14 @@ export default function App() {
 
   useEffect(() => () => {
     recognitionRef.current?.stop();
-    window.speechSynthesis?.cancel();
+    audioOperationRef.current += 1;
+    audioAbortRef.current?.abort();
+    const audio = audioRef.current;
+    if (audio) {
+      audio.pause();
+      if (audio._objectUrl) URL.revokeObjectURL(audio._objectUrl);
+      audio.removeAttribute("src");
+    }
   }, []);
 
   const handleKeyDown = (e) => {
@@ -542,7 +615,7 @@ export default function App() {
           },
         },
       ]);
-      if (voiceReply) speakMessage(messages.length + 1, data.reply, data.language || language);
+      if (voiceReplyRef.current) playMessageAudio({ id: messages.length + 1, text: data.reply, language: data.language || language });
     } catch (err) {
       setMessages((prev) => [
         ...prev,
@@ -561,6 +634,7 @@ export default function App() {
   };
 
   const handleReset = async () => {
+    stopActiveAudio();
     const res = await fetch(`${API_BASE}/api/reset/${STUDENT_ID}`, {
       method: "POST",
     });
@@ -643,6 +717,23 @@ export default function App() {
         flexDirection: "column",
       }}
     >
+      {audioError && (
+        <div role="alert" style={{ position: "fixed", right: 18, bottom: 18, zIndex: 50, maxWidth: "min(90vw, 420px)", padding: "10px 14px", border: "1px solid #b91c1c", borderRadius: 9, background: "#450a0a", color: "#fecaca", boxShadow: "0 8px 30px rgba(0,0,0,.4)", fontSize: 13 }}>
+          {audioError}
+          <button type="button" onClick={() => setAudioError("")} aria-label="Dismiss audio error" style={{ marginLeft: 12, background: "transparent", color: "inherit", border: 0, cursor: "pointer" }}>×</button>
+        </div>
+      )}
+      {listening && (
+        <div className="voice-overlay" role="status" aria-live="polite" aria-label="Listening">
+          <div className="voice-orb-wrap" style={{ "--voice-beat": `${Math.max(0.48, 1.15 - (voiceActivity % 4) * 0.12)}s` }}>
+            <div className="voice-orb">
+              <span className="voice-orb-core" />
+            </div>
+          </div>
+          <div className="voice-caption">Listening{recognitionTextRef.current ? ` · ${recognitionTextRef.current}` : "…"}</div>
+          <div className="voice-hint">Speak now · click the microphone to finish</div>
+        </div>
+      )}
       {/* Top Header */}
       <header
         style={{
@@ -768,8 +859,11 @@ export default function App() {
             type="button"
             aria-pressed={voiceReply}
             onClick={() => {
-              if (voiceReply) stopSpeaking();
-              setVoiceReply((enabled) => !enabled);
+              stopActiveAudio();
+              setVoiceReply((enabled) => {
+                voiceReplyRef.current = !enabled;
+                return !enabled;
+              });
             }}
             style={{ background: voiceReply ? "#064e3b" : "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: "8px", padding: "6px 9px", cursor: "pointer", fontSize: "12px" }}
           >Voice Reply: {voiceReply ? "ON" : "OFF"}</button>
@@ -962,15 +1056,16 @@ export default function App() {
                 {m.role === "assistant" ? renderAssistantMarkdown(m.text) : <div>{m.text}</div>}
 
                 {m.role === "assistant" && (
+                  <>
                   <button
                     type="button"
-                    onClick={() => speakMessage(idx, m.text, m.language || language)}
-                    aria-label={speakingMessage === idx ? "Stop spoken reply" : "Listen to reply"}
+                    onClick={() => toggleSpeakMessage({ id: idx, text: m.text, language: m.language || language })}
+                    aria-label={speakingMsgId === idx ? "Stop spoken reply" : "Listen to reply"}
                     style={{ display: "inline-flex", alignItems: "center", gap: "5px", marginTop: "5px", background: "#0f172a", color: "#cbd5e1", border: "1px solid #334155", borderRadius: "6px", padding: "4px 7px", cursor: "pointer", fontSize: "11px" }}
                   >
-                    {speakingMessage === idx ? <VolumeX size={13} /> : <Volume2 size={13} />}
-                    {speakingMessage === idx ? "Stop" : "Listen"}
+                    {audioLoadingId === idx ? "⏳ Loading..." : speakingMsgId === idx ? "⏹ Stop" : "🔊 Listen"}
                   </button>
+                  </>
                 )}
 
                 {m.meta && (

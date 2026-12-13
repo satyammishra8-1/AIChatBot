@@ -5,10 +5,12 @@ import re
 import logging
 import shutil
 import json
+import io
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi import File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from typing import Literal
 from openai import OpenAI, OpenAIError
@@ -195,6 +197,11 @@ class ChatRequest(BaseModel):
     turn_number: int = 1
 
 
+class TTSRequest(BaseModel):
+    text: str
+    language: str = "auto"
+
+
 LANGUAGE_NAMES = {
     "kn": "Kannada",
     "hi": "Hindi",
@@ -214,6 +221,57 @@ def _detect_language(message: str) -> str | None:
         if any(start <= ord(char) <= end for char in message):
             return language
     return None
+
+
+def _clean_tts_text(text: str) -> str:
+    cleaned = (text or "").replace("**", "")
+    cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-*]\s+", "", cleaned)
+    cleaned = cleaned.replace("•", " ").replace("`", "").replace("_", "")
+    cleaned = re.sub(
+        r"f\s*\(\s*n\s*\)\s*=\s*g\s*\(\s*n\s*\)\s*\+\s*h\s*\(\s*n\s*\)",
+        "f of n equals g of n plus h of n",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\bA\s*\*", "A star", cleaned)
+    cleaned = re.sub(r"\bO\s*\(\s*1\s*\)", "O of 1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bO\s*\(\s*N\s*\)", "O of N", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+@app.post("/api/tts")
+def synthesize_speech(req: TTSRequest):
+    clean_text = _clean_tts_text(req.text)
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Text is required for speech synthesis.")
+
+    supported_languages = {"en", "kn", "hi", "ta", "te"}
+    requested_language = (req.language or "auto").lower().split("-")[0]
+    detected_language = _detect_language(clean_text)
+    effective_language = requested_language if requested_language in supported_languages else None
+    if requested_language == "auto":
+        effective_language = detected_language or "en"
+    elif detected_language and detected_language != effective_language:
+        effective_language = detected_language
+    effective_language = effective_language or "en"
+
+    try:
+        from gtts import gTTS
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Backend TTS is unavailable; install gTTS.") from exc
+
+    try:
+        audio_buffer = io.BytesIO()
+        gTTS(
+            text=clean_text,
+            lang=effective_language,
+            tld="co.in" if effective_language == "en" else "com",
+        ).write_to_fp(audio_buffer)
+        return Response(content=audio_buffer.getvalue(), media_type="audio/mpeg")
+    except Exception as exc:
+        logging.exception("Backend TTS synthesis failed for language %s: %s", effective_language, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 def _has_native_script(text: str, language: str) -> bool:
