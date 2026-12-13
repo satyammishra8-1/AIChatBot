@@ -205,16 +205,18 @@ def build_compressed_prompt(
     language_instruction = ""
     if language != "en":
         language_names = {"kn": "Kannada", "hi": "Hindi", "ta": "Tamil", "te": "Telugu"}
+        native_scripts = {
+            "kn": "Kannada native Unicode script (\u0c95\u0ca8\u0ccd\u0ca8\u0ca1 \u0cb2\u0cbf\u0caa\u0cbf)",
+            "hi": "Hindi Devanagari native Unicode script (\u0939\u093f\u0928\u094d\u0926\u0940 \u0926\u0947\u0935\u0928\u093e\u0917\u0930\u0940 \u0932\u093f\u092a\u093f)",
+            "ta": "Tamil native Unicode script (\u0ba4\u0bae\u0bbf\u0bb4\u0bcd)",
+            "te": "Telugu native Unicode script (\u0c24\u0c46\u0c32\u0c41\u0c17\u0c41)",
+        }
         target_language = language_names.get(language, "the selected language")
-        native_scripts = {"kn": "Kannada script (ಕನ್ನಡ ಲಿಪಿ)", "hi": "Devanagari script (हिन्दी लिपि)", "ta": "Tamil script (தமிழ் எழுத்து)", "te": "Telugu script (తెలుగు లిపి)"}
         language_instruction = (
-            f" Write every student-facing field (core_definition, key_exam_points, concrete_example, style_response, "
-            f"and socratic_reply) naturally in {target_language}, like a helpful university professor. ALL explanations, "
-            f"connectors, examples, and questions must use {native_scripts.get(language, 'the native script')}. "
-            "Never use Romanized transliteration (Kanglish, Hinglish, Tanglish, or Tenglish). Keep only standard "
-            "VTU BCS515B technical keywords, algorithm names, and formulas in English, such as Intelligent Agent, "
-            "Percept Sequence, Rational Agent, Sensors, Actuators, A* Search, Admissible Heuristic, and "
-            "f(n) = g(n) + h(n). Do not translate or transliterate those terms."
+            f"Write all student-facing explanations and Socratic questions strictly in {target_language}, using only {native_scripts.get(language, 'the selected native Unicode script')} for prose. "
+            "Never use Romanized Hinglish, Kanglish, Tanglish, or Tenglish. Keep ONLY VTU BCS515B technical terms and formulas in English, "
+            "including standard algorithm names and notation such as Intelligent Agent, A* Search, Admissible Heuristic, and f(n) = g(n) + h(n). "
+            "Do not transliterate English technical terms into Romanized local-language prose."
         )
     instructions = (
         "You are COGNIGRAPH-AI, a warm, encouraging university professor tutoring VTU 5th-Sem Artificial Intelligence (BCS515B), "

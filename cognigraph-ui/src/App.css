@@ -227,3 +227,114 @@
     border-right-color: var(--border);
   }
 }
+
+.voice-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: radial-gradient(ellipse at center, rgba(15, 23, 42, 0.64), rgba(2, 6, 23, 0.84) 54%, rgba(2, 6, 23, 0.94));
+  pointer-events: none;
+  animation: voice-overlay-in 220ms ease-out both;
+}
+
+.voice-orb-wrap {
+  width: 176px;
+  height: 176px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(34, 211, 238, 0.28), rgba(99, 102, 241, 0.12) 48%, transparent 72%);
+  animation: voice-halo 1.5s ease-in-out infinite;
+}
+
+.voice-orb {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse at 34% 25%, rgba(255, 255, 255, 0.95) 0 3%, transparent 17%),
+    radial-gradient(ellipse at 67% 32%, #fb4c9a 0 9%, transparent 35%),
+    radial-gradient(ellipse at 32% 67%, #19d7ef 0 7%, transparent 39%),
+    radial-gradient(ellipse at 69% 72%, #6948ef 0 10%, transparent 38%),
+    radial-gradient(circle at 50% 49%, #a5f3fc 0 6%, #8b5cf6 25%, #172554 58%, #020617 76%);
+  box-shadow: 0 0 22px rgba(34, 211, 238, 0.7), 0 0 52px rgba(168, 85, 247, 0.48), inset -9px -12px 20px rgba(2, 6, 23, 0.72), inset 7px 6px 16px rgba(255, 255, 255, 0.36);
+  animation: voice-orb-breathe var(--voice-beat, 1s) ease-in-out infinite alternate;
+}
+
+.voice-orb::before,
+.voice-orb::after {
+  content: "";
+  position: absolute;
+  inset: -30%;
+  border-radius: 42%;
+  mix-blend-mode: screen;
+  filter: blur(7px);
+}
+
+.voice-orb::before {
+  background: conic-gradient(from 20deg, transparent 0 12%, rgba(236, 72, 153, 0.88) 19%, transparent 31%, rgba(34, 211, 238, 0.85) 43%, transparent 56%, rgba(129, 140, 248, 0.82) 69%, transparent 82%);
+  animation: voice-swirl 3.2s linear infinite;
+}
+
+.voice-orb::after {
+  inset: 13%;
+  background: radial-gradient(ellipse at 36% 28%, rgba(255,255,255,.82), transparent 30%), radial-gradient(ellipse at 66% 70%, rgba(217,70,239,.58), transparent 58%);
+  filter: blur(5px);
+}
+
+.voice-orb-core {
+  position: absolute;
+  z-index: 1;
+  inset: 39%;
+  border-radius: 50%;
+  background: #dffbff;
+  box-shadow: 0 0 16px 8px rgba(103, 232, 249, 0.74), 0 0 30px 14px rgba(216, 70, 239, 0.48);
+}
+
+.voice-caption {
+  max-width: min(80vw, 620px);
+  color: #f8fafc;
+  font-size: 15px;
+  line-height: 1.5;
+  text-align: center;
+  text-shadow: 0 1px 12px rgba(2, 6, 23, 0.9);
+}
+
+.voice-hint {
+  color: #cbd5e1;
+  font-size: 12px;
+  opacity: 0.82;
+}
+
+@keyframes voice-orb-breathe {
+  from { transform: scale(0.94); filter: saturate(0.88) brightness(0.94); }
+  to { transform: scale(1.07); filter: saturate(1.3) brightness(1.16); }
+}
+
+@keyframes voice-swirl {
+  to { transform: rotate(360deg) scale(1.08); }
+}
+
+@keyframes voice-halo {
+  50% { transform: scale(1.12); opacity: 0.72; }
+}
+
+@keyframes voice-overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-orb-wrap,
+  .voice-orb,
+  .voice-orb::before,
+  .voice-overlay { animation-duration: 8s; }
+}
