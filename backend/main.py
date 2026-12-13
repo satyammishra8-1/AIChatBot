@@ -223,6 +223,57 @@ def _detect_language(message: str) -> str | None:
     return None
 
 
+ROMANIZED_LANGUAGE_MARKERS = {
+    "kn": re.compile(r"\b(?:andre|andara|yenu|enu|hege|vivarisi|tilisi|bagge)\b", re.IGNORECASE),
+    "hi": re.compile(r"\b(?:kya|hai|kaise|samjhao|batao|kyu|aur)\b", re.IGNORECASE),
+    "ta": re.compile(r"\b(?:enna|epdi|sollunga|vilakkam)\b", re.IGNORECASE),
+    "te": re.compile(r"\b(?:enti|ela|cheppandi|gurinchi)\b", re.IGNORECASE),
+}
+
+
+def _resolve_language(message: str, requested_lang: str) -> str:
+    requested = (requested_lang or "auto").strip().lower()
+    if requested in {"kn", "hi", "ta", "te"}:
+        return requested
+
+    script_language = _detect_language(message)
+    if script_language:
+        return script_language
+
+    has_latin_text = bool(re.search(r"[A-Za-z]", message or ""))
+    if has_latin_text:
+        marker_scores = {
+            language: len(marker_pattern.findall(message))
+            for language, marker_pattern in ROMANIZED_LANGUAGE_MARKERS.items()
+        }
+        best_language = max(marker_scores, key=marker_scores.get)
+        if marker_scores[best_language]:
+            return best_language
+
+    if requested == "auto" and has_latin_text and client is not None:
+        try:
+            response = client.chat.completions.create(
+                model=OPENAI_MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Identify the language of this short user message. Return exactly one code: en, kn, hi, ta, or te. Treat Latin-script Kannada/Hindi/Tamil/Telugu as their language, not English.",
+                    },
+                    {"role": "user", "content": message[:500]},
+                ],
+                temperature=0,
+                max_tokens=4,
+                timeout=2.0,
+            )
+            result = (response.choices[0].message.content or "").strip().lower().strip("`'\" .\n\r")
+            if result in {"en", "kn", "hi", "ta", "te"}:
+                return result
+        except Exception as exc:
+            logging.info("Auto language classification unavailable (%s); defaulting to English.", type(exc).__name__)
+
+    return "en"
+
+
 def _clean_tts_text(text: str) -> str:
     cleaned = (text or "").replace("**", "")
     cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", "", cleaned)
@@ -867,12 +918,8 @@ def deterministic_tutor_fallback(
 @app.post("/api/chat")
 def chat_turn(req: ChatRequest):
     t0 = time.perf_counter()
-    detected_language = _detect_language(req.message)
-    if detected_language:
-        req.language = detected_language
-    elif req.language == "auto":
-        req.language = "en"
-    english_query = _normalize_query_to_english(req.message, req.language)
+    resolved_language = _resolve_language(req.message, req.language)
+    english_query = _normalize_query_to_english(req.message, resolved_language)
 
     # 1. Load 15-node student DAG from MongoDB (or in-memory fallback)
     dag_doc = get_or_create_student_dag(req.student_id)
@@ -915,7 +962,7 @@ def chat_turn(req: ChatRequest):
         conceptual_question=is_conceptual_explanation,
         style=style,
         history=history,
-        language=req.language,
+        language=resolved_language,
     )
     t_pre_llm = time.perf_counter()
 
@@ -987,7 +1034,7 @@ def chat_turn(req: ChatRequest):
         prompt_tokens = max(1, math.ceil((len(system_prompt.encode("utf-8")) + len(req.message.encode("utf-8"))) / 4))
         used_fallback = True
         used_model = "deterministic_tutor_fallback"
-    if req.language != "en" and not used_fallback:
+    if resolved_language != "en" and client is not None:
         live_reply_text = "\n".join((
             parsed.core_definition,
             "\n".join(parsed.key_exam_points),
@@ -995,7 +1042,7 @@ def chat_turn(req: ChatRequest):
             parsed.style_response,
             parsed.socratic_reply,
         ))
-        if not _has_native_script(live_reply_text, req.language) and client is not None:
+        if not _has_native_script(live_reply_text, resolved_language) and client is not None:
             script_names = {"kn": "Kannada", "hi": "Devanagari", "ta": "Tamil", "te": "Telugu"}
             technical_terms = (
                 "Preserve English technical keywords and formulas verbatim, including Intelligent Agent, Percept Sequence, "
@@ -1005,7 +1052,7 @@ def chat_turn(req: ChatRequest):
                 normalized = client.chat.completions.create(
                     model=OPENAI_MODEL,
                     messages=[
-                        {"role": "system", "content": f"Rewrite all non-technical prose in native {script_names[req.language]} Unicode script. Never use Romanized transliteration. {technical_terms} Keep all meaning, structure, and JSON field values. Return only valid JSON with keys core_definition, key_exam_points, concrete_example, style_response, socratic_reply."},
+                        {"role": "system", "content": f"Rewrite all non-technical prose in native {script_names[resolved_language]} Unicode script. Never use Romanized transliteration. {technical_terms} Keep all meaning, structure, and JSON field values. Return only valid JSON with keys core_definition, key_exam_points, concrete_example, style_response, socratic_reply."},
                         {"role": "user", "content": json.dumps({
                             "core_definition": parsed.core_definition,
                             "key_exam_points": parsed.key_exam_points,
@@ -1018,7 +1065,7 @@ def chat_turn(req: ChatRequest):
                     max_tokens=1200,
                 )
                 normalized_data = json.loads(normalized.choices[0].message.content or "{}")
-                if _has_native_script(json.dumps(normalized_data, ensure_ascii=False), req.language):
+                if _has_native_script(json.dumps(normalized_data, ensure_ascii=False), resolved_language):
                     normalized_points = normalized_data.get("key_exam_points", parsed.key_exam_points)
                     if not isinstance(normalized_points, list):
                         normalized_points = parsed.key_exam_points
@@ -1040,7 +1087,7 @@ def chat_turn(req: ChatRequest):
             "ta": ("எளிய சொற்களில்", "நினைவில் கொள்ள வேண்டிய முக்கிய கருத்துகள்", "நிஜ உலக எடுத்துக்காட்டு", "உங்கள் முறை (விரைவு சரிபார்ப்பு)"),
             "te": ("సరళమైన మాటల్లో", "గుర్తుంచుకోవాల్సిన ముఖ్యాంశాలు", "నిజ జీవిత ఉదాహరణ", "మీ వంతు (త్వరిత తనిఖీ)"),
         }
-        simple_label, key_label, example_label, quick_label = section_labels[req.language]
+        simple_label, key_label, example_label, quick_label = section_labels[resolved_language]
         local_content = deterministic_tutor_fallback(
             req.message,
             active_id,
@@ -1049,7 +1096,7 @@ def chat_turn(req: ChatRequest):
             style=style,
         )
         core_definition = _clean_student_prose(parsed.core_definition)
-        if not core_definition and req.language == "en":
+        if not core_definition and resolved_language == "en":
             core_definition = local_content.core_definition
         key_exam_points = [
             _clean_student_prose(point)
@@ -1057,7 +1104,7 @@ def chat_turn(req: ChatRequest):
             if _clean_student_prose(point)
         ]
         point_limit = 6 if style == "detailed_exam" else 4
-        if req.language == "en":
+        if resolved_language == "en":
             for point in local_content.key_exam_points:
                 target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
                 if len(key_exam_points) >= target_points:
@@ -1066,10 +1113,10 @@ def chat_turn(req: ChatRequest):
                     key_exam_points.append(point)
         key_exam_points = key_exam_points[:point_limit]
         concrete_example = _clean_student_prose(parsed.concrete_example)
-        if not concrete_example and req.language == "en":
+        if not concrete_example and resolved_language == "en":
             concrete_example = local_content.concrete_example
         style_response = _strip_raw_italics(parsed.style_response).strip()
-        if not style_response and req.language == "en":
+        if not style_response and resolved_language == "en":
             style_response = local_content.style_response
         native_probe_fallbacks = {
             "kn": f"{CURRICULUM[active_id]['title']} ಅನ್ನು ಒಂದು ಉದಾಹರಣೆಯಲ್ಲಿ ನೀವು ಹೇಗೆ ಅನ್ವಯಿಸುತ್ತೀರಿ?",
@@ -1082,12 +1129,12 @@ def chat_turn(req: ChatRequest):
             TOPIC_PROBES.get(
                 active_id,
                 f"Can you apply {CURRICULUM[active_id]['title']} to a concrete example?",
-            ) if req.language == "en" else native_probe_fallbacks[req.language],
+            ) if resolved_language == "en" else native_probe_fallbacks[resolved_language],
         )
-        if definition_followup and req.language == "en":
+        if definition_followup and resolved_language == "en":
             core_definition, key_exam_points, _ = _definition_followup_content(active_id)
             reply_text = (
-                f"**{ 'VTU Exam Definition' if req.language == 'en' else simple_label }:**\n{core_definition}\n\n"
+                f"**{ 'VTU Exam Definition' if resolved_language == 'en' else simple_label }:**\n{core_definition}\n\n"
                 f"**{key_label}:**\n"
                 + "\n".join(f"- {point}" for point in key_exam_points[:3])
                 + f"\n\n**{quick_label}:**\n{socratic_question}"
@@ -1127,7 +1174,7 @@ def chat_turn(req: ChatRequest):
             "ta": f"{node_title} பற்றிய உங்கள் புரிதல் {mastery_pct}% உள்ளது. படிப்படியாகச் சிந்திப்போம்: {node_title}-ஐ வரையறுக்கும் முக்கிய நிபந்தனை அல்லது கூறுகள் யாவை?",
             "te": f"{node_title} పై మీ అవగాహన {mastery_pct}% ఉంది. దశలవారీగా ఆలోచిద్దాం: {node_title}ను నిర్వచించే ప్రధాన షరతు లేదా భాగాలు ఏమిటి?",
         }
-        reply_text = guardrail_replies.get(req.language, (
+        reply_text = guardrail_replies.get(resolved_language, (
             f"[Guardrail Blocked Direct Answer] Your mastery on {node_title} is {mastery_pct}%. "
             f"Let's break it down step-by-step: what core condition or components define {node_title}?"
         ))
@@ -1184,7 +1231,7 @@ def chat_turn(req: ChatRequest):
 
     return {
         "reply": reply_text,
-        "language": req.language,
+        "language": resolved_language,
         "response_mode": "local_fallback" if used_fallback else "openai",
         "used_model": used_model,
         "fallback_reason": fallback_reason,
