@@ -1,231 +1,252 @@
-import { useEffect, useRef, useState } from "react";
-import { PhoneOff } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
 
-export default function VoiceCall({ apiBase, studentId, onTranscript, onClose }) {
-  const [status, setStatus] = useState("Connecting…");
-  const socketRef = useRef(null);
+export default function VoiceCall({ apiBase = "http://127.0.0.1:8000", studentId, onTranscript, onClose }) {
+  const [status, setStatus] = useState("Listening...");
+  const [phase, setPhase] = useState("listening"); // "listening" | "thinking" | "speaking"
+  const wsRef = useRef(null);
   const recognitionRef = useRef(null);
-  const audioRef = useRef(null);
   const audioQueueRef = useRef([]);
-  const currentAudioUrlRef = useRef(null);
-  const openRef = useRef(true);
-  const pendingEndRef = useRef(false);
-  const transcriptCallbackRef = useRef(onTranscript);
-  const closeCallbackRef = useRef(onClose);
+  const currentAudioRef = useRef(null);
+  const isPlayingRef = useRef(false);
 
-  transcriptCallbackRef.current = onTranscript;
-  closeCallbackRef.current = onClose;
-
-  const clearPlayback = () => {
+  const stopAudioNow = () => {
     audioQueueRef.current = [];
-    const audio = audioRef.current;
-    if (audio) {
-      audio.pause();
-      audio.currentTime = 0;
-      audio.removeAttribute("src");
-      audio.load();
+    if (currentAudioRef.current) {
+      currentAudioRef.current.pause();
+      currentAudioRef.current = null;
     }
-    if (currentAudioUrlRef.current) {
-      URL.revokeObjectURL(currentAudioUrlRef.current);
-      currentAudioUrlRef.current = null;
-    }
+    isPlayingRef.current = false;
   };
 
-  const playNextAudio = () => {
-    if (!openRef.current || currentAudioUrlRef.current || !audioQueueRef.current.length) return;
-    const audio = audioRef.current;
-    if (!audio) return;
-    const wav = audioQueueRef.current.shift();
-    const url = URL.createObjectURL(wav);
-    currentAudioUrlRef.current = url;
-    audio.src = url;
+  const playNext = () => {
+    if (isPlayingRef.current || audioQueueRef.current.length === 0) return;
+    isPlayingRef.current = true;
+    setPhase("speaking");
+    setStatus("Teacher speaking...");
+
+    const url = audioQueueRef.current.shift();
+    const audio = new Audio(url);
+    currentAudioRef.current = audio;
+
     audio.onended = () => {
       URL.revokeObjectURL(url);
-      currentAudioUrlRef.current = null;
-      playNextAudio();
-    };
-    audio.onerror = () => {
-      URL.revokeObjectURL(url);
-      currentAudioUrlRef.current = null;
-      playNextAudio();
+      isPlayingRef.current = false;
+      if (audioQueueRef.current.length === 0) {
+        setPhase("listening");
+        setStatus("Listening...");
+      }
+      playNext();
     };
     audio.play().catch(() => {
-      URL.revokeObjectURL(url);
-      currentAudioUrlRef.current = null;
-      setStatus("Tap the screen or check audio permissions to hear the teacher.");
+      isPlayingRef.current = false;
+      playNext();
     });
   };
 
-  const startRecognition = (socket) => {
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Recognition) {
-      setStatus("Speech recognition is not available in this browser.");
+  useEffect(() => {
+    const wsUrl = `${apiBase.replace(/^http/, "ws")}/ws/voice-call`;
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "blob";
+    wsRef.current = ws;
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      alert("Please use Google Chrome or Microsoft Edge for live Voice Call.");
+      onClose?.();
       return;
     }
-    const recognition = new Recognition();
-    recognition.lang = "en-IN";
+
+    const recognition = new SpeechRecognition();
     recognition.continuous = true;
     recognition.interimResults = true;
+    recognition.lang = "en-IN";
+    recognitionRef.current = recognition;
+
     recognition.onspeechstart = () => {
-      clearPlayback();
-      if (socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: "interrupt" }));
+      stopAudioNow();
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "interrupt" }));
       }
-      setStatus("Listening");
+      setPhase("listening");
+      setStatus("Listening...");
     };
+
     recognition.onresult = (event) => {
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        const text = result[0]?.transcript?.trim();
-        if (result.isFinal && text && socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: "speech", text }));
-          setStatus("Thinking");
+      const last = event.results[event.results.length - 1];
+      if (last.isFinal) {
+        const text = last[0].transcript.trim();
+        if (text && ws.readyState === WebSocket.OPEN) {
+          stopAudioNow();
+          setPhase("thinking");
+          setStatus("Thinking...");
+          ws.send(JSON.stringify({ type: "speech", text, student_id: studentId }));
         }
       }
     };
-    recognition.onerror = (event) => {
-      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-        setStatus("Microphone permission is required for a voice call.");
-        openRef.current = false;
-      }
-    };
+
     recognition.onend = () => {
-      if (openRef.current && socket.readyState === WebSocket.OPEN) {
-        window.setTimeout(() => {
-          if (openRef.current && socket.readyState === WebSocket.OPEN) {
-            try { recognition.start(); } catch { /* recognition may still be restarting */ }
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        try { recognition.start(); } catch {}
+      }
+    };
+
+    ws.onopen = () => {
+      setPhase("listening");
+      setStatus("Listening...");
+      try { recognition.start(); } catch {}
+    };
+
+    ws.onmessage = (event) => {
+      if (event.data instanceof Blob) {
+        const url = URL.createObjectURL(event.data);
+        audioQueueRef.current.push(url);
+        playNext();
+      } else {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "final_transcript") {
+          if (onTranscript && msg.transcript?.length) {
+            onTranscript(msg.transcript);
           }
-        }, 250);
+          stopAudioNow();
+          recognition.onend = null;
+          try { recognition.stop(); } catch {}
+          ws.close();
+          onClose?.();
+        }
       }
     };
-    recognitionRef.current = recognition;
-    try {
-      recognition.start();
-    } catch {
-      setStatus("Could not start speech recognition.");
-    }
-  };
-
-  useEffect(() => {
-    openRef.current = true;
-    const wsBase = apiBase.replace(/^http/, "ws");
-    const socket = new WebSocket(`${wsBase}/ws/voice-call`);
-    socket.binaryType = "arraybuffer";
-    socketRef.current = socket;
-    audioRef.current = new Audio();
-
-    socket.onopen = () => {
-      socket.send(JSON.stringify({ type: "start", student_id: studentId }));
-      if (pendingEndRef.current) {
-        socket.send(JSON.stringify({ type: "end_call" }));
-        return;
-      }
-      setStatus("Listening");
-      startRecognition(socket);
-    };
-    socket.onmessage = (event) => {
-      if (typeof event.data !== "string") {
-        audioQueueRef.current.push(new Blob([event.data], { type: "audio/wav" }));
-        playNextAudio();
-        return;
-      }
-      let message;
-      try {
-        message = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (message.type === "ready") setStatus("Listening");
-      if (message.type === "thinking") setStatus("Thinking");
-      if (message.type === "sentence") setStatus("Speaking");
-      if (message.type === "audio_error") setStatus("Teacher audio is unavailable; continuing the call.");
-      if (message.type === "error") setStatus(message.detail || "Voice call error.");
-      if (message.type === "interrupted") setStatus("Listening");
-      if (message.type === "end_call") {
-        transcriptCallbackRef.current?.(message.final_transcript || []);
-        closeCallbackRef.current?.();
-      }
-    };
-    socket.onerror = () => setStatus("Could not connect to the voice teacher.");
-    socket.onclose = () => closeCallbackRef.current?.();
 
     return () => {
-      openRef.current = false;
-      recognitionRef.current?.stop();
-      clearPlayback();
-      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
-        socket.close();
-      }
+      stopAudioNow();
+      recognition.onend = null;
+      try { recognition.stop(); } catch {}
+      if (ws.readyState === WebSocket.OPEN) ws.close();
     };
   }, [apiBase, studentId]);
 
-  const endCall = () => {
-    openRef.current = false;
-    recognitionRef.current?.stop();
-    clearPlayback();
-    const socket = socketRef.current;
-    if (socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "end_call" }));
-      setStatus("Ending call");
-    } else if (socket?.readyState === WebSocket.CONNECTING) {
-      pendingEndRef.current = true;
-      setStatus("Ending call");
+  const handleEndCall = () => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "end_call" }));
     } else {
-      closeCallbackRef.current?.();
+      onClose?.();
     }
   };
+
+  const orbTheme = {
+    listening: {
+      gradient: "radial-gradient(circle at 35% 35%, #60a5fa, #2563eb 55%, #1e1b4b)",
+      glow: "0 0 60px rgba(59, 130, 246, 0.75), 0 0 120px rgba(37, 99, 235, 0.45)",
+      ring: "rgba(96, 165, 250, 0.35)",
+      anim: "geminiBreathe 2.8s ease-in-out infinite",
+    },
+    thinking: {
+      gradient: "radial-gradient(circle at 35% 35%, #c084fc, #7c3aed 55%, #1e1b4b)",
+      glow: "0 0 70px rgba(168, 85, 247, 0.8), 0 0 130px rgba(124, 58, 237, 0.5)",
+      ring: "rgba(192, 132, 252, 0.4)",
+      anim: "geminiSpinPulse 1.4s ease-in-out infinite",
+    },
+    speaking: {
+      gradient: "radial-gradient(circle at 35% 35%, #34d399, #06b6d4 50%, #3b82f6 85%)",
+      glow: "0 0 80px rgba(52, 211, 153, 0.85), 0 0 150px rgba(6, 182, 212, 0.55)",
+      ring: "rgba(52, 211, 153, 0.45)",
+      anim: "geminiSpeakWave 0.9s ease-in-out infinite",
+    },
+  }[phase];
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Voice Teacher phone call"
+      aria-label="Live Voice Teacher Call"
       style={{
         position: "fixed",
         inset: 0,
         zIndex: 100,
+        background: "radial-gradient(circle at center, rgba(15, 23, 42, 0.94) 0%, rgba(2, 6, 23, 0.98) 100%)",
+        backdropFilter: "blur(14px)",
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
-        justifyContent: "center",
-        gap: 24,
-        background: "rgba(2, 6, 23, 0.97)",
+        justifyContent: "space-between",
+        padding: "48px 24px",
         color: "#f8fafc",
       }}
     >
-      <div
-        aria-hidden="true"
-        style={{
-          width: 150,
-          height: 150,
-          borderRadius: "50%",
-          background: "radial-gradient(circle at 35% 30%, #67e8f9, #2563eb 55%, #172554)",
-          boxShadow: "0 0 70px rgba(56, 189, 248, 0.3)",
-          animation: "voice-orb-pulse 1.8s ease-in-out infinite",
-        }}
-      />
-      <div role="status" aria-live="polite" style={{ color: "#cbd5e1", fontSize: 16 }}>
-        {status}
+      <style>{`
+        @keyframes geminiBreathe {
+          0%, 100% { transform: scale(1); }
+          50% { transform: scale(1.08); }
+        }
+        @keyframes geminiSpinPulse {
+          0%, 100% { transform: scale(0.95) rotate(0deg); }
+          50% { transform: scale(1.06) rotate(180deg); }
+        }
+        @keyframes geminiSpeakWave {
+          0%, 100% { transform: scale(1.02); }
+          50% { transform: scale(1.18); }
+        }
+        @keyframes geminiRipple {
+          0% { transform: scale(0.95); opacity: 0.7; }
+          100% { transform: scale(1.75); opacity: 0; }
+        }
+      `}</style>
+
+      <div style={{ textAlign: "center" }}>
+        <div style={{ fontSize: "12px", letterSpacing: "0.14em", textTransform: "uppercase", color: "#38bdf8", fontWeight: 700 }}>
+          COGNIGRAPH-AI Live Voice Teacher
+        </div>
+        <div style={{ fontSize: "13px", color: "#94a3b8", marginTop: "4px" }}>
+          VTU BCS515B • Speak naturally or interrupt anytime
+        </div>
       </div>
-      <button
-        type="button"
-        onClick={endCall}
-        aria-label="End call"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          padding: "12px 20px",
-          border: 0,
-          borderRadius: 999,
-          background: "#dc2626",
-          color: "#fff",
-          cursor: "pointer",
-          fontWeight: 700,
-        }}
-      >
-        <PhoneOff size={18} /> End Call
-      </button>
+
+      {/* Center Gemini-style Glowing Orb */}
+      <div style={{ position: "relative", width: "220px", height: "220px", display: "grid", placeItems: "center" }}>
+        <div
+          style={{
+            position: "absolute",
+            width: "180px",
+            height: "180px",
+            borderRadius: "50%",
+            border: `2px solid ${orbTheme.ring}`,
+            animation: "geminiRipple 2.4s ease-out infinite",
+          }}
+        />
+        <div
+          style={{
+            width: "156px",
+            height: "156px",
+            borderRadius: "50%",
+            background: orbTheme.gradient,
+            boxShadow: orbTheme.glow,
+            animation: orbTheme.anim,
+            transition: "background 400ms ease, box-shadow 400ms ease",
+          }}
+        />
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "20px" }}>
+        <div style={{ fontSize: "18px", fontWeight: 600, letterSpacing: "0.02em", color: "#e2e8f0" }}>
+          {status}
+        </div>
+        <button
+          type="button"
+          onClick={handleEndCall}
+          style={{
+            padding: "13px 28px",
+            borderRadius: "999px",
+            border: "1px solid rgba(248, 113, 113, 0.4)",
+            background: "#dc2626",
+            color: "#ffffff",
+            fontSize: "15px",
+            fontWeight: 700,
+            cursor: "pointer",
+            boxShadow: "0 10px 30px rgba(220, 38, 38, 0.4)",
+          }}
+        >
+          End Call &amp; Sync Transcript
+        </button>
+      </div>
     </div>
   );
 }
