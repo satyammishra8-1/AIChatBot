@@ -1,3 +1,12 @@
+fastapi
+uvicorn[standard]
+openai
+google-genai
+python-dotenv
+chromadb
+pymongo
+networkx
 pymupdf4llm
+pypdf
 python-multipart
 gTTS

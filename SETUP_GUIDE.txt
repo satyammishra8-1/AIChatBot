@@ -1,0 +1,137 @@
+﻿COGNIGRAPH AI - LOCAL SETUP GUIDE
+================================
+
+For a fresh GitHub clone on Windows, macOS, or Ubuntu/Debian Linux. Install system tools first, clone the repository, then run the backend and frontend in separate VS Code terminals.
+
+1. INSTALL SYSTEM PREREQUISITES FROM THE TERMINAL
+
+Windows PowerShell (Windows Package Manager / winget):
+    winget install --id Git.Git -e --source winget
+    winget install --id Python.Python.3.12 -e --source winget
+    winget install --id OpenJS.NodeJS.LTS -e --source winget
+    winget install --id Microsoft.VisualStudioCode -e --source winget
+
+Close and reopen PowerShell after installation so PATH changes take effect. Verify:
+    git --version
+    py --version
+    python --version
+    node --version
+    npm --version
+    code --version
+
+macOS (Homebrew; install Homebrew first if needed from https://brew.sh):
+    brew install git python@3.12 node
+    brew install --cask visual-studio-code
+
+Verify:
+    git --version
+    python3 --version
+    node --version
+    npm --version
+    code --version
+
+Ubuntu/Debian Linux:
+    sudo apt update && sudo apt install -y git python3 python3-venv python3-pip nodejs npm
+
+Verify:
+    git --version
+    python3 --version
+    node --version
+    npm --version
+
+Install VS Code on Linux using Microsoft's official instructions for your distribution: https://code.visualstudio.com/docs/setup/linux. Then verify `code --version`.
+
+Python 3.11 or newer is required; Python 3.11-3.13 is recommended. Use Python 3.12 where available. Node.js LTS and npm are required. Vite 8 can require a newer Node runtime than Node 18; use a current supported Node LTS if npm or Vite reports an engine/version error.
+
+Create a Gemini API key in Google AI Studio: https://aistudio.google.com/app/apikey. Add it to backend/.env as GEMINI_API_KEY=your_key, based on backend/.env.example. Keep the key private and never commit backend/.env. Chrome or Edge is recommended for Web Speech API microphone input and audio playback.
+
+2. INSTALL VS CODE EXTENSIONS FROM THE TERMINAL
+
+Run these commands after installing VS Code. Each extension name, ID, and purpose:
+- Python (ms-python.python): Python language support and environment selection.
+- Pylance (ms-python.vscode-pylance): Python completion and analysis.
+- ES7+ React/Redux/React-Native snippets (dsznajder.es7-react-js-snippets): React code snippets.
+- ESLint (dbaeumer.vscode-eslint): JavaScript lint integration.
+- Prettier - Code formatter (esbenp.prettier-vscode): code formatting.
+- Thunder Client (rangav.vscode-thunder-client): send API requests to /api/chat and /api/tts.
+
+    code --install-extension ms-python.python
+    code --install-extension ms-python.vscode-pylance
+    code --install-extension dsznajder.es7-react-js-snippets
+    code --install-extension dbaeumer.vscode-eslint
+    code --install-extension esbenp.prettier-vscode
+    code --install-extension rangav.vscode-thunder-client
+
+Tailwind is not a dependency in cognigraph-ui/package.json, so Tailwind CSS IntelliSense is not included. REST Client (humao.rest-client) is an alternative to Thunder Client if preferred.
+
+3. CLONE, CREATE ENVIRONMENT, AND RUN THE BACKEND
+
+Replace <your-repo-url> and <repo-folder> with your GitHub clone URL and resulting folder name. Run clone from the directory where you want the project. Open the repository in VS Code with `code .`.
+
+Windows PowerShell (from repository root):
+    git clone <your-repo-url>
+    cd <repo-folder>
+    code .
+    py -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install --upgrade pip
+    pip install -r backend/requirements.txt
+    Copy-Item backend\.env.example backend\.env
+    code backend\.env
+
+Edit backend\.env and replace the placeholder with your Google AI Studio key:
+    GEMINI_API_KEY=your_google_ai_studio_api_key
+
+Start backend from repository root with the virtual environment active:
+    cd backend
+    uvicorn main:app --reload --port 8000
+
+Open http://127.0.0.1:8000/docs to verify FastAPI is running.
+
+macOS/Linux Bash (from repository root):
+    git clone <your-repo-url>
+    cd <repo-folder>
+    code .
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install --upgrade pip
+    pip install -r backend/requirements.txt
+    cp backend/.env.example backend/.env
+    code backend/.env
+
+Edit backend/.env and replace the placeholder with your Google AI Studio key:
+    GEMINI_API_KEY=your_google_ai_studio_api_key
+
+Start backend from repository root with the virtual environment active:
+    cd backend
+    uvicorn main:app --reload --port 8000
+
+Open http://127.0.0.1:8000/docs to verify FastAPI is running.
+
+backend/requirements.txt includes FastAPI, Uvicorn, OpenAI-compatible and Google Gemini clients, ChromaDB, PyMongo, NetworkX, PyMuPDF4LLM, pypdf, multipart upload support, gTTS, and python-dotenv.
+
+4. INSTALL AND RUN THE FRONTEND
+
+Open a second VS Code terminal at the repository root. Keep the backend running in the first terminal.
+
+    cd cognigraph-ui
+    npm install
+    npm run dev
+
+Open http://localhost:5173 (or the local URL printed by Vite).
+
+5. QUICK SMOKE TEST AND TROUBLESHOOTING
+
+Verify these four features:
+1. Ask a question in English, Kannada, or Hindi and confirm a reply appears.
+2. Click Listen and confirm audio plays through /api/tts.
+3. Upload a PDF and confirm indexing completes.
+4. Open Live Patent Telemetry and confirm the graph updates after a chat turn.
+
+Common fixes:
+- GEMINI_API_KEY missing: confirm backend/.env exists, the key is present without quotes or spaces around `=`, and restart the backend after editing. Never put a real key in .env.example.
+- Port 8000 occupied: stop the other process or use `uvicorn main:app --reload --port 8001`. The frontend may need its API URL changed if you use another port.
+- Port 5173 occupied: stop the other Vite process. Vite may select another port; open the URL it prints.
+- PowerShell blocks environment activation: run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that terminal, then activate again. This applies only to that PowerShell process. Alternatively use Command Prompt and `.venv\Scripts\activate.bat`.
+- gTTS missing: activate .venv, run `pip install -r backend/requirements.txt`, and restart Uvicorn.
+- MongoDB: optional. Without MONGO_URI, the app falls back to in-memory student records. ChromaDB stores local index data under the backend working directory.
