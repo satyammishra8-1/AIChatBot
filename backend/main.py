@@ -36,6 +36,7 @@ from engine import (
     verify_no_leak,
     build_compressed_prompt,
     estimate_full_context_tokens,
+    is_syllabus_related,
 )
 
 load_dotenv()
@@ -80,6 +81,10 @@ else:
     logging.warning("No LLM API key is configured; local tutor synthesis will answer requests.")
 
 app = FastAPI(title="COGNIGRAPH-AI BCS515B Backend")
+
+from voice_teacher import router as voice_call_router
+
+app.include_router(voice_call_router)
 
 
 @app.on_event("startup")
@@ -942,6 +947,52 @@ def chat_turn(req: ChatRequest):
         save_student_dag(req.student_id, dag_doc)
     active_id = dag_doc["active_node"]
     active_node = dag_doc["nodes"][active_id]
+
+    if not is_syllabus_related(english_query, contextual_followup):
+        reply_text = (
+            "⚠️ **Out of Syllabus / Reference:** This question is not related to your "
+            "**VTU BCS515B** syllabus or textbook references.\n\n"
+            f"Let's return to your current BCS515B topic, {active_node['title']}. "
+            f"What would you like to understand about {active_node['title']}?"
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        save_student_dag(req.student_id, dag_doc)
+        log_patent_telemetry(
+            {
+                "student_id": req.student_id,
+                "turn_number": req.turn_number,
+                "active_node": active_id,
+                "cli_score": 0.0,
+                "cli_state": "SYLLABUS_GUARDRAIL",
+                "backtracked": False,
+                "guardrail_blocked": True,
+                "prompt_tokens": 0,
+                "baseline_est_tokens": 0,
+                "token_savings_pct": 0.0,
+                "payload_bytes": 0,
+                "cpu_overhead_ms": elapsed_ms,
+                "total_latency_ms": elapsed_ms,
+            }
+        )
+        return {
+            "reply": reply_text,
+            "language": resolved_language,
+            "response_mode": "guardrail",
+            "used_model": "syllabus_guardrail",
+            "fallback_reason": None,
+            "active_node": active_id,
+            "cli_score": 0.0,
+            "cli_state": "SYLLABUS_GUARDRAIL",
+            "backtracked": False,
+            "guardrail_blocked": True,
+            "prompt_tokens": 0,
+            "baseline_est_tokens": 0,
+            "payload_bytes": 0,
+            "token_savings_pct": 0.0,
+            "cpu_overhead_ms": elapsed_ms,
+            "sources": [],
+            "nodes": dag_doc["nodes"],
+        }
 
     # 2. Compute CLI from input-device telemetry & lock scaffolding state
     cli_score, cli_state = compute_cli_and_state(
