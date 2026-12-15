@@ -13,6 +13,7 @@ import {
   Mic,
 } from "lucide-react";
 import DagGraph from "./DagGraph";
+import VoiceCall from "./VoiceCall";
 import "./App.css";
 
 function renderInlineMarkdown(text, keyPrefix) {
@@ -386,10 +387,7 @@ export default function App() {
   const activeAudioMessageRef = useRef(null);
   const audioRef = useRef(null);
   if (!audioRef.current && typeof Audio !== "undefined") audioRef.current = new Audio();
-  const [listening, setListening] = useState(false);
-  const [voiceActivity, setVoiceActivity] = useState(0);
-  const recognitionRef = useRef(null);
-  const recognitionTextRef = useRef("");
+  const [voiceCallOpen, setVoiceCallOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [nodes, setNodes] = useState({});
   const [activeNode, setActiveNode] = useState("M3_ASTAR");
@@ -423,51 +421,6 @@ export default function App() {
     token_savings_pct: 0,
     cpu_overhead_ms: 0,
   });
-
-  const speechLocale = (code) => {
-    if (code === "auto") {
-      const browserLocale = navigator.language?.toLowerCase();
-      const supported = ["kn-IN", "hi-IN", "ta-IN", "te-IN", "en-IN"];
-      return supported.find((locale) => locale.toLowerCase() === browserLocale)
-        || supported.find((locale) => locale.slice(0, 2).toLowerCase() === browserLocale?.slice(0, 2))
-        || "en-IN";
-    }
-    return ({ kn: "kn-IN", hi: "hi-IN", ta: "ta-IN", te: "te-IN", en: "en-IN" })[code] || "en-IN";
-  };
-
-  const toggleListening = () => {
-    if (listening) {
-      recognitionRef.current?.stop();
-      return;
-    }
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Recognition) {
-      setUploadStatus("Speech recognition is not available in this browser.");
-      return;
-    }
-    const recognition = new Recognition();
-    recognition.lang = language === "auto" ? (navigator.language || "en-IN") : speechLocale(language);
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognitionRef.current = recognition;
-    recognitionTextRef.current = "";
-    firstKeystrokeRef.current = Date.now();
-    recognition.onstart = () => setListening(true);
-    recognition.onresult = (event) => {
-      const transcript = Array.from(event.results).map((result) => result[0]?.transcript || "").join("");
-      setInput(transcript);
-      recognitionTextRef.current = transcript;
-      setVoiceActivity((activity) => activity + 1);
-      setDwellMs(Date.now() - (firstKeystrokeRef.current || Date.now()));
-    };
-    recognition.onerror = () => setListening(false);
-    recognition.onend = () => {
-      setListening(false);
-      const transcript = recognitionTextRef.current.trim();
-      if (transcript) sendMessage(transcript);
-    };
-    recognition.start();
-  };
 
   const stopActiveAudio = (clearError = true) => {
     audioOperationRef.current += 1;
@@ -646,7 +599,6 @@ export default function App() {
   }, [input]);
 
   useEffect(() => () => {
-    recognitionRef.current?.stop();
     audioOperationRef.current += 1;
     audioAbortRef.current?.abort();
     const audio = audioRef.current;
@@ -848,16 +800,22 @@ export default function App() {
           <button type="button" onClick={() => setAudioError("")} aria-label="Dismiss audio error" style={{ marginLeft: 12, background: "transparent", color: "inherit", border: 0, cursor: "pointer" }}>×</button>
         </div>
       )}
-      {listening && (
-        <div className="voice-overlay" role="status" aria-live="polite" aria-label="Listening">
-          <div className="voice-orb-wrap" style={{ "--voice-beat": `${Math.max(0.48, 1.15 - (voiceActivity % 4) * 0.12)}s` }}>
-            <div className="voice-orb">
-              <span className="voice-orb-core" />
-            </div>
-          </div>
-          <div className="voice-caption">Listening{recognitionTextRef.current ? ` · ${recognitionTextRef.current}` : "…"}</div>
-          <div className="voice-hint">Speak now · click the microphone to finish</div>
-        </div>
+      {voiceCallOpen && (
+        <VoiceCall
+          apiBase={API_BASE}
+          studentId={STUDENT_ID}
+          onTranscript={(transcript) => {
+            setMessages((previous) => [
+              ...previous,
+              ...transcript.map((message) => ({
+                role: message.role,
+                text: message.text,
+                meta: null,
+              })),
+            ]);
+          }}
+          onClose={() => setVoiceCallOpen(false)}
+        />
       )}
       {/* Top Header */}
       <header
@@ -1346,10 +1304,10 @@ export default function App() {
           >
             <button
               type="button"
-              onClick={toggleListening}
-              aria-label={listening ? "Stop microphone" : "Start microphone"}
-              aria-pressed={listening}
-              style={{ background: listening ? "#7f1d1d" : "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: "8px", padding: "0 12px", cursor: "pointer" }}
+              onClick={() => setVoiceCallOpen(true)}
+              aria-label="Start Voice Teacher phone call"
+              aria-pressed={voiceCallOpen}
+              style={{ background: voiceCallOpen ? "#064e3b" : "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: "8px", padding: "0 12px", cursor: "pointer" }}
             ><Mic size={16} /></button>
             <input
               type="text"
