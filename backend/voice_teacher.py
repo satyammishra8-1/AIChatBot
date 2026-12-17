@@ -3,6 +3,7 @@ import io
 import asyncio
 import importlib
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from openai import AsyncOpenAI
@@ -10,7 +11,7 @@ from openai import AsyncOpenAI
 from database import CURRICULUM, retrieve_node_context
 from engine import is_syllabus_related
 
-load_dotenv()
+load_dotenv(override=True)
 
 try:
     edge_tts = importlib.import_module("edge_tts")
@@ -119,17 +120,33 @@ async def generate_teacher_reply(recent_messages: list[dict]) -> str:
 
 
 async def synthesize_full_reply(text: str) -> bytes | None:
-    if edge_tts is None:
-        return None
-    try:
-        communicate = edge_tts.Communicate(text=text, voice=TEACHER_VOICE, rate="+2%")
-        buf = io.BytesIO()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                buf.write(chunk["data"])
-        return buf.getvalue() or None
-    except Exception:
-        return None
+    load_dotenv(override=True)
+    colab_url = (os.getenv("COLAB_TTS_URL") or "").strip().strip('"').strip("'").rstrip("/")
+    if colab_url:
+        try:
+            async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+                res = await client.post(
+                    f"{colab_url}/tts",
+                    json={"text": text, "language": "en"},
+                )
+                content_type = res.headers.get("content-type", "")
+                print(f"[voice_teacher] Colab TTS status={res.status_code} type={content_type} bytes={len(res.content)}")
+                if res.status_code == 200 and "audio" in content_type and res.content:
+                    return res.content
+        except Exception as exc:
+            print("[voice_teacher] Colab TTS offline, using fallback:", repr(exc))
+
+    if edge_tts is not None:
+        try:
+            communicate = edge_tts.Communicate(text=text, voice=TEACHER_VOICE, rate="+2%")
+            buf = io.BytesIO()
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    buf.write(chunk["data"])
+            return buf.getvalue() or None
+        except Exception:
+            pass
+    return None
 
 
 @router.websocket("/ws/voice-call")
