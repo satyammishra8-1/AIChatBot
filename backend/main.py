@@ -195,6 +195,7 @@ def upload_pdf(
 class ChatRequest(BaseModel):
     student_id: str = "demo_student_1"
     message: str
+    answer_mode: Literal["learn", "vtu_exam"] = "learn"
     language: Literal["auto", "en", "kn", "hi", "ta", "te"] = "en"
     history: list[dict] = Field(default_factory=list, max_length=4)
     dwell_ms: int = 4000
@@ -830,6 +831,68 @@ def _fallback_style_response(
     return ""
 
 
+def _fallback_exam_keywords(active_id: str) -> list[str]:
+    candidates = [
+        CURRICULUM[active_id]["title"],
+        *TOPIC_ALIASES.get(active_id, ()),
+        *QUICK_CHECK_ANSWER_TERMS.get(active_id, ()),
+    ]
+    keywords = []
+    seen = set()
+    for candidate in candidates:
+        normalized = " ".join(candidate.split())
+        key = normalized.casefold()
+        if normalized and key not in seen:
+            keywords.append(normalized)
+            seen.add(key)
+        if len(keywords) == 6:
+            break
+    return keywords
+
+
+def _bold_fallback_exam_point(point: str, keywords: list[str]) -> str:
+    for keyword in keywords:
+        match = re.search(re.escape(keyword), point, re.IGNORECASE)
+        if match:
+            return f"{point[:match.start()]}**{match.group(0)}**{point[match.end():]}"
+
+    stop_words = {"a", "an", "and", "as", "by", "for", "from", "in", "is", "it", "of", "on", "or", "the", "to", "uses", "with"}
+    for match in re.finditer(r"\b[A-Za-z][A-Za-z0-9*-]*\b", point):
+        if match.group(0).casefold() not in stop_words and len(match.group(0)) > 2:
+            return f"{point[:match.start()]}**{match.group(0)}**{point[match.end():]}"
+    return point
+
+
+def _fallback_exam_style_response(active_id: str, syllabus_context: str) -> str:
+    relevant = _extract_relevant_sentences(
+        syllabus_context,
+        CURRICULUM[active_id]["title"],
+        active_id,
+        limit=8,
+    )
+    complexity_terms = re.compile(
+        r"\b(?:O\s*\(|time complexity|space complexity|complete|completeness|optimal|optimality|"
+        r"advantage|disadvantage|trade-off)\b",
+        re.IGNORECASE,
+    )
+    complexity_points = [
+        item["text"] for item in relevant if complexity_terms.search(item["text"])
+    ][:2]
+    if not complexity_points:
+        complexity_points = [
+            "The retrieved VTU context does not specify a time/space bound or additional advantage for this topic."
+        ]
+    keyword_lines = "\n".join(
+        f"- **{keyword}**" for keyword in _fallback_exam_keywords(active_id)
+    )
+    return (
+        "**Complexity / Advantages (1-2 Marks):**\n"
+        + "\n".join(f"- {point}" for point in complexity_points)
+        + "\n\n**Must-Write Examiner Keywords:**\n"
+        + keyword_lines
+    )
+
+
 @app.post("/select-node")
 def select_node(req: SelectNodeRequest):
     if req.node_id not in CURRICULUM:
@@ -846,6 +909,7 @@ def deterministic_tutor_fallback(
     syllabus_context: str,
     conceptual_question: bool = False,
     style: str = "standard",
+    answer_mode: str = "learn",
 ) -> TutorStructuredOutput:
     """Keep tutoring and misconception routing available when OpenAI is unavailable."""
     normalized = message.lower()
@@ -885,14 +949,22 @@ def deterministic_tutor_fallback(
             active_id,
             syllabus_context,
         )
-        style_response = _fallback_style_response(
-            style,
-            message,
-            active_id,
-            core_definition,
-            key_exam_points,
-            concrete_example,
-        )
+        if answer_mode == "vtu_exam":
+            keywords = _fallback_exam_keywords(active_id)
+            key_exam_points = [
+                _bold_fallback_exam_point(point, keywords)
+                for point in key_exam_points
+            ]
+            style_response = _fallback_exam_style_response(active_id, syllabus_context)
+        else:
+            style_response = _fallback_style_response(
+                style,
+                message,
+                active_id,
+                core_definition,
+                key_exam_points,
+                concrete_example,
+            )
         reply = TOPIC_PROBES.get(
             active_id,
             f"Can you apply the idea from {CURRICULUM[active_id]['title']} to a concrete example?",
@@ -977,6 +1049,7 @@ def chat_turn(req: ChatRequest):
         return {
             "reply": reply_text,
             "language": resolved_language,
+            "answer_mode": req.answer_mode,
             "response_mode": "guardrail",
             "used_model": "syllabus_guardrail",
             "fallback_reason": None,
@@ -1014,6 +1087,7 @@ def chat_turn(req: ChatRequest):
         style=style,
         history=history,
         language=resolved_language,
+        answer_mode=req.answer_mode,
     )
     t_pre_llm = time.perf_counter()
 
@@ -1081,6 +1155,7 @@ def chat_turn(req: ChatRequest):
             syllabus_context,
             conceptual_question=is_conceptual_explanation,
             style=style,
+            answer_mode=req.answer_mode,
         )
         prompt_tokens = max(1, math.ceil((len(system_prompt.encode("utf-8")) + len(req.message.encode("utf-8"))) / 4))
         used_fallback = True
@@ -1145,6 +1220,7 @@ def chat_turn(req: ChatRequest):
             syllabus_context,
             conceptual_question=True,
             style=style,
+            answer_mode=req.answer_mode,
         )
         core_definition = _clean_student_prose(parsed.core_definition)
         if not core_definition and resolved_language == "en":
@@ -1163,6 +1239,12 @@ def chat_turn(req: ChatRequest):
                 if point not in key_exam_points:
                     key_exam_points.append(point)
         key_exam_points = key_exam_points[:point_limit]
+        if req.answer_mode == "vtu_exam":
+            exam_keywords = _fallback_exam_keywords(active_id)
+            key_exam_points = [
+                point if "**" in point else _bold_fallback_exam_point(point, exam_keywords)
+                for point in key_exam_points
+            ]
         concrete_example = _clean_student_prose(parsed.concrete_example)
         if not concrete_example and resolved_language == "en":
             concrete_example = local_content.concrete_example
@@ -1182,7 +1264,16 @@ def chat_turn(req: ChatRequest):
                 f"Can you apply {CURRICULUM[active_id]['title']} to a concrete example?",
             ) if resolved_language == "en" else native_probe_fallbacks[resolved_language],
         )
-        if definition_followup and resolved_language == "en":
+        if req.answer_mode == "vtu_exam":
+            style_response = _fallback_exam_style_response(active_id, syllabus_context)
+            reply_text = (
+                f"**Definition (1-2 Marks):**\n{core_definition}\n\n"
+                "**Key Points / Steps (2-4 Marks):**\n"
+                + "\n".join(f"- {point}" for point in key_exam_points[:5])
+                + f"\n\n**Worked Example (2 Marks):**\n{concrete_example}\n\n"
+                f"{style_response}\n\n**Quick Check:**\n{socratic_question}"
+            ).strip()
+        elif definition_followup and resolved_language == "en":
             core_definition, key_exam_points, _ = _definition_followup_content(active_id)
             reply_text = (
                 f"**{ 'VTU Exam Definition' if resolved_language == 'en' else simple_label }:**\n{core_definition}\n\n"
@@ -1297,6 +1388,7 @@ def chat_turn(req: ChatRequest):
         "token_savings_pct": token_savings_pct,
         "cpu_overhead_ms": cpu_overhead_ms,
         "sources": _source_metadata(syllabus_context) if is_conceptual_explanation else [],
+        "answer_mode": req.answer_mode,
         "nodes": dag_doc["nodes"],
     }
 

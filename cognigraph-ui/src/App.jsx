@@ -376,6 +376,7 @@ export default function App() {
     },
   ]);
   const [input, setInput] = useState("");
+  const [answerMode, setAnswerMode] = useState("learn");
   const [language, setLanguage] = useState("en");
   const [voiceReply, setVoiceReply] = useState(false);
   const voiceReplyRef = useRef(false);
@@ -625,6 +626,7 @@ export default function App() {
   const sendMessage = async (overrideText = null) => {
     const textToSend = (overrideText ?? input).trim();
     if (!textToSend || loading) return;
+    const answerModeForRequest = answerMode;
 
     const finalDwell = firstKeystrokeRef.current
       ? Date.now() - firstKeystrokeRef.current
@@ -648,6 +650,7 @@ export default function App() {
         body: JSON.stringify({
           student_id: STUDENT_ID,
           message: textToSend,
+          answer_mode: answerModeForRequest,
           history,
           dwell_ms: finalDwell,
           backspace_count: backspaceCount,
@@ -689,6 +692,7 @@ export default function App() {
             guardrail_blocked: data.guardrail_blocked,
             active_node: data.active_node,
             sources: data.sources || [],
+            answer_mode: data.answer_mode || answerModeForRequest,
           },
         },
       ]);
@@ -785,6 +789,7 @@ export default function App() {
 
   return (
     <div
+      className={`cognigraph-app mode-${answerMode === "vtu_exam" ? "vtu-exam" : "learn"}`}
       style={{
         minHeight: "100vh",
         background: "#020617",
@@ -1075,15 +1080,13 @@ export default function App() {
       >
         {/* LEFT PANE: Socratic Chat & Live Input Telemetry */}
         <div
+          className="chat-panel"
           style={{
             display: "flex",
             flexDirection: "column",
-            background: "#0f172a",
-            border: "1px solid #1e293b",
             borderRadius: "12px",
             overflow: "hidden",
-          minWidth: 0,
-          transition: "all 300ms ease",
+            minWidth: 0,
           }}
         >
           {/* Live Telemetry Sensor Bar */}
@@ -1102,6 +1105,11 @@ export default function App() {
               Live Dwell: <strong>{(dwellMs / 1000).toFixed(1)}s</strong> | Edits:{" "}
               <strong>{backspaceCount}</strong>
             </span>
+            {answerMode === "vtu_exam" && (
+              <span className="exam-mode-banner" role="status">
+                🎓 VTU Exam Mode · Marking Scheme &amp; Keywords
+              </span>
+            )}
             <span>
               Last CLI: <strong>{latestTelemetry.cli_score}</strong> (
               <span style={{ color: "#38bdf8" }}>{latestTelemetry.cli_state}</span>)
@@ -1124,7 +1132,7 @@ export default function App() {
               <div
                 key={idx}
                 data-testid={`chat-message-${m.role}`}
-                className={m.role === "assistant" ? "text-left" : undefined}
+                className={m.role === "assistant" ? "text-left chat-assistant-bubble" : undefined}
                 style={{
                   alignSelf: m.role === "user" ? "flex-end" : "flex-start",
                   maxWidth: "85%",
@@ -1136,6 +1144,24 @@ export default function App() {
                   ...(m.role === "assistant" ? { textAlign: "left" } : {}),
                 }}
               >
+                {m.role === "assistant" && m.meta?.answer_mode === "vtu_exam" && (
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      marginBottom: "7px",
+                      padding: "3px 7px",
+                      border: "1px solid rgba(245, 158, 11, 0.3)",
+                      borderRadius: "999px",
+                      background: "rgba(245, 158, 11, 0.1)",
+                      color: "#fcd34d",
+                      fontSize: "9px",
+                      fontWeight: 700,
+                      letterSpacing: "0.02em",
+                    }}
+                  >
+                    VTU Exam
+                  </span>
+                )}
                 {m.role === "assistant" ? renderAssistantMarkdown(m.text) : <div>{m.text}</div>}
 
                 {m.role === "assistant" && (
@@ -1295,57 +1321,86 @@ export default function App() {
 
           {/* Input Box */}
           <div
+            className="chat-input-bar"
             style={{
               display: "flex",
-              gap: "8px",
-              padding: "12px",
-              borderTop: "1px solid #1e293b",
+              flexDirection: "column",
+              gap: "9px",
+              padding: "10px 12px 12px",
             }}
           >
-            <button
-              type="button"
-              onClick={() => setVoiceCallOpen(true)}
-              aria-label="Start Voice Teacher phone call"
-              aria-pressed={voiceCallOpen}
-              style={{ background: voiceCallOpen ? "#064e3b" : "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: "8px", padding: "0 12px", cursor: "pointer" }}
-            ><Mic size={16} /></button>
-            <input
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={language === "en"
-                ? "Ask a concept or type your reasoning (dwell latency & backspaces tracked live)..."
-                : `Ask a concept or type your reasoning (${({ auto: "auto-detected language", kn: "Kannada", hi: "Hindi", ta: "Tamil", te: "Telugu" })[language]} + English terms supported)...`}
+            <div
+              role="group"
+              aria-label="Answer mode"
               style={{
-                flex: 1,
-                background: "#020617",
+                display: "inline-flex",
+                alignSelf: "flex-start",
+                gap: "3px",
+                padding: "3px",
                 border: "1px solid #334155",
-                borderRadius: "8px",
-                padding: "10px 12px",
-                color: "#f8fafc",
-                fontSize: "13.5px",
-                outline: "none",
-              }}
-            />
-            <button
-              onClick={() => sendMessage()}
-              disabled={loading}
-              style={{
-                background: "#2563eb",
-                color: "#fff",
-                border: "none",
-                borderRadius: "8px",
-                padding: "0 16px",
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                gap: "6px",
-                fontWeight: 600,
+                borderRadius: "999px",
+                background: "#0f172a",
               }}
             >
-              <Send size={15} /> Send
-            </button>
+              {[
+                { id: "learn", label: "💡 Learning" },
+                { id: "vtu_exam", label: "🎓 VTU Exam" },
+              ].map((mode) => {
+                const selected = answerMode === mode.id;
+                const examSelected = selected && mode.id === "vtu_exam";
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setAnswerMode(mode.id)}
+                    style={{
+                      border: "none",
+                      borderRadius: "999px",
+                      padding: "6px 11px",
+                      background: selected ? (examSelected ? "rgba(245, 158, 11, 0.18)" : "rgba(148, 163, 184, 0.16)") : "transparent",
+                      color: selected ? (examSelected ? "#fcd34d" : "#e2e8f0") : "#94a3b8",
+                      boxShadow: examSelected ? "0 0 12px rgba(245, 158, 11, 0.16)" : "none",
+                      fontSize: "11px",
+                      fontWeight: selected ? 700 : 500,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                      transition: "all 0.25s ease",
+                    }}
+                  >
+                    {mode.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ display: "flex", gap: "8px" }}>
+              <button
+                type="button"
+                onClick={() => setVoiceCallOpen(true)}
+                aria-label="Start Voice Teacher phone call"
+                aria-pressed={voiceCallOpen}
+                style={{ background: voiceCallOpen ? "#064e3b" : "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: "8px", padding: "0 12px", cursor: "pointer" }}
+              ><Mic size={16} /></button>
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={answerMode === "vtu_exam"
+                  ? "Ask any BCS515B topic for VTU marking-scheme answer..."
+                  : language === "en"
+                    ? "Ask a concept or type your reasoning (dwell latency & backspaces tracked live)..."
+                    : `Ask a concept or type your reasoning (${({ auto: "auto-detected language", kn: "Kannada", hi: "Hindi", ta: "Tamil", te: "Telugu" })[language]} + English terms supported)...`}
+                className="chat-input"
+              />
+              <button
+                onClick={() => sendMessage()}
+                disabled={loading}
+                className="chat-send-button"
+              >
+                <Send size={15} /> Send
+              </button>
+            </div>
           </div>
         </div>
 

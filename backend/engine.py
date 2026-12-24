@@ -171,6 +171,7 @@ def build_compressed_prompt(
     style: str = "standard",
     history: list[dict] | None = None,
     language: str = "en",
+    answer_mode: str = "learn",
 ) -> tuple[str, int]:
     """
     Patent Novelty #1: Non-Linear Graph-State Context Compression.
@@ -217,6 +218,20 @@ def build_compressed_prompt(
             "Ground facts only in VTU_SYLLABUS_REF and recent conversation, paraphrase, "
             "and do not mention figures, chapters, or cross-references. Do not invent unsupported facts."
         )
+        if answer_mode == "vtu_exam":
+            response_mode += (
+                " VTU_EXAM answer mode (explanation turns only): Use this semester exam step-marking scheme. "
+                "core_definition must be crisp textbook wording for **Definition (1-2 Marks)**. "
+                "key_exam_points must contain 3-5 distinct **Key Points / Steps (2-4 Marks)** as bullet-ready points "
+                "with bolded examiner keywords. concrete_example must be a relatable example or short trace for "
+                "**Worked Example (2 Marks)**. style_response must contain exactly two bold-headed sections in this "
+                "order, each using bullet lists: **Complexity / Advantages (1-2 Marks):** with exact time/space "
+                "complexity, completeness/optimality, or pros/cons when relevant and supported by VTU_SYLLABUS_REF; "
+                "if not specified there, say so without inventing; then **Must-Write Examiner Keywords:** with "
+                "4-6 distinct syllabus-grounded terms, each bolded. Use only bold (**...**) and bullet-list syntax; "
+                "never use Markdown tables, numbered lists, or raw LaTeX blocks. Keep the one friendly follow-up "
+                "question. These section headings may remain in English when another response language is selected."
+            )
     else:
         response_mode = (
             "This is a problem-solving, assessment, or answer-seeking turn. core_definition MUST be empty, "
