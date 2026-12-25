@@ -291,22 +291,25 @@ def build_compressed_prompt(
     exam_marks = marks if marks in {5, 8, 10} else 10
     mark_schemes = {
         5: (
-            "Use exactly these answer sections: **Definition (1-2M)** with crisp textbook wording; "
-            "**Key Points (2-3M)** with 3-4 concise points; **Short Example (1M)** with one brief "
-            "example; and **Must-Write Examiner Keywords** with 4-6 bolded syllabus terms."
+            "Write about 120-160 words total. Use exactly these answer sections: **Definition (1-2M)** with a "
+            "crisp one- or two-line textbook definition; **Key Points (2-3M)** with exactly 3 concise points; "
+            "**Short Example (1M)** with one brief everyday example and no long trace; and "
+            "**Must-Write Examiner Keywords** with 3-4 genuine textbook terms, not routing aliases or topic titles."
         ),
         8: (
-            "Use exactly these answer sections: **Definition (1-2M)**; "
-            "**Steps / Algorithm / Subcategories (3-4M)** with 4-5 distinct points; "
-            "**Worked Example (1-2M)**; **Complexity / Pros-Cons (1M)**; and "
-            "**Must-Write Examiner Keywords** with 4-6 bolded syllabus terms."
+            "Write about 220-280 words total. Use **Definition (1-2M)**; "
+            "**Steps / Algorithm / Subcategories (3-4M)** with exactly five concise steps labeled Step 1 through "
+            "Step 5 as bold text within bullet items; **Worked Example (1-2M)** with a numerical graph example "
+            "showing g(n), h(n), and f(n); **Complexity / Optimality (1M)** with two concise lines; and "
+            "**Must-Write Examiner Keywords** with exactly five genuine textbook terms."
         ),
         10: (
-            "Use exactly these answer sections: **Definition & Core Principle (2M)**; "
-            "**Detailed Algorithm / Formula / Syntax / Subcategories (4M)** with 5-6 distinct points; "
-            "**Multi-Step Worked Example / Trace (2M)**; "
-            "**Complexity & Advantages / Limitations (2M)**; and "
-            "**Must-Write Examiner Keywords** with 4-6 bolded syllabus terms."
+            "Write about 320-420 words total. Use **Definition & Core Principle (2M)**; "
+            "**Detailed Algorithm / Formula / Syntax / Subcategories (4M)** with a complete six-step algorithm "
+            "covering Open/Closed list flow and admissibility/consistency; **Multi-Step Worked Example / Trace (2M)** "
+            "with at least two numerical paths, explicit g(n), h(n), f(n), and the selected solution; "
+            "**Complexity & Advantages / Limitations (2M)** with worst-case time/space, completeness, optimality, "
+            "and a limitation; and **Must-Write Examiner Keywords** with 5-6 genuine textbook terms."
         ),
     }
     if conceptual_question:
@@ -328,9 +331,12 @@ def build_compressed_prompt(
                 f" VTU_EXAM answer mode for a {exam_marks}-mark explanation: "
                 f"{mark_schemes[exam_marks]} Put the definition in core_definition, the requested number of "
                 "distinct answer points in key_exam_points, the example in concrete_example, and the complexity "
-                "discussion (only when requested by this mark scheme) plus keyword list in style_response. Give "
-                "exact complexity or pros/cons only when supported by VTU_SYLLABUS_REF; otherwise state that the "
-                "retrieved context does not specify it. "
+                "discussion (only when requested by this mark scheme) plus keyword list in style_response. For "
+                "A* Search, use the standard BCS515B properties: an admissible heuristic never overestimates h*(n); "
+                "consistency requires h(n) <= c(n,n') + h(n'); graph search is optimal with a consistent heuristic "
+                "(or reopening); finite branching and a positive minimum step cost give completeness; and worst-case "
+                "time and space are exponential, commonly expressed as O(b^d). Do not replace these established "
+                "textbook facts with a missing-context placeholder. "
                 "Use only bold (**...**) and bullet-list syntax; never use Markdown tables, numbered lists, or raw "
                 "LaTeX blocks. Keep the one friendly follow-up question. Section headings may remain in English "
                 "when another response language is selected."

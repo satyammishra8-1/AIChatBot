@@ -836,22 +836,31 @@ def _fallback_style_response(
 
 
 def _fallback_exam_keywords(active_id: str) -> list[str]:
-    candidates = [
-        CURRICULUM[active_id]["title"],
-        *TOPIC_ALIASES.get(active_id, ()),
-        *QUICK_CHECK_ANSWER_TERMS.get(active_id, ()),
-    ]
-    keywords = []
-    seen = set()
-    for candidate in candidates:
-        normalized = " ".join(candidate.split())
-        key = normalized.casefold()
-        if normalized and key not in seen:
-            keywords.append(normalized)
-            seen.add(key)
-        if len(keywords) == 6:
-            break
-    return keywords
+    examiner_terms = {
+        "M1_AGENTS": ("Percept Sequence", "Performance Measure", "Sensors", "Actuators", "Rationality"),
+        "M1_PEAS": ("Performance Measure", "Environment", "Actuators", "Sensors", "Task Environment"),
+        "M2_STATE": ("Initial State", "Actions", "Transition Model", "Goal Test", "Path Cost"),
+        "M2_BFS_DFS": ("FIFO Queue", "LIFO Stack", "Completeness", "Optimality", "Branching Factor"),
+        "M2_UCS_IDS": ("Path Cost g(n)", "Priority Queue", "Depth-Limited Search", "Completeness", "Optimality"),
+        "M3_HEURISTIC": ("Heuristic h(n)", "True Cost h*(n)", "Admissibility", "Consistency", "Never Overestimates"),
+        "M3_ASTAR": (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Admissible Heuristic",
+            "Consistent / Monotonic Heuristic",
+            "Completeness",
+            "Optimality",
+            "Open & Closed Lists",
+        ),
+        "M3_LOCAL": ("Evaluation Function", "Local Maximum", "Plateau", "Simulated Annealing", "Temperature Schedule"),
+        "M4_PROP_LOGIC": ("Proposition", "Logical Connectives", "Implication", "Modus Ponens", "Inference"),
+        "M4_WUMPUS": ("Knowledge Base", "TELL", "ASK", "Percepts", "Breeze", "Stench"),
+        "M4_FOL_SYNTAX": ("Predicate", "Constant", "Variable", "Function", "Universal Quantifier", "Existential Quantifier"),
+        "M4_UNIFY": ("Substitution", "Most General Unifier", "Unification", "Forward Chaining", "Data-Driven Inference"),
+        "M5_BACKWARD": ("Goal-Driven Search", "Query", "Rule", "Unification", "Subgoals", "AND-OR Search"),
+        "M5_RESOLUTION": ("Conjunctive Normal Form", "Skolemization", "Negated Query", "Unification", "Resolution", "Empty Clause"),
+        "M5_PLANNING": ("STRIPS", "Initial State", "Goal State", "Preconditions", "Effects", "Action Schema"),
+    }
+    return list(examiner_terms.get(active_id, ("Definition", "Key Principle", "Example", "Application"))[:6])
 
 
 def _bold_fallback_exam_point(point: str, keywords: list[str]) -> str:
@@ -888,12 +897,32 @@ def _fallback_exam_style_response(
         item["text"] for item in relevant if complexity_terms.search(item["text"])
     ][:2]
     if not complexity_points:
-        complexity_points = [
-            "The retrieved VTU context does not specify a time/space bound or additional advantage for this topic."
-        ]
+        complexity_points = {
+            "M2_BFS_DFS": [
+                "Breadth-first search takes O(b^(d+1)) time and space; it is complete for finite branching and optimal when step costs are equal.",
+                "Depth-first search takes O(b^m) time and O(bm) space; it is not generally optimal and can fail on infinite paths.",
+            ],
+            "M2_UCS_IDS": [
+                "Uniform-cost search is complete when each step cost is at least a positive ε and is optimal for nonnegative costs.",
+                "Iterative deepening uses O(bd) space and O(b^d) time; it is complete and optimal for equal step costs.",
+            ],
+            "M3_HEURISTIC": [
+                "Admissibility requires h(n) ≤ h*(n); consistency requires h(n) ≤ c(n,n') + h(n').",
+                "A heuristic guides informed search; its quality affects search effort, while admissibility protects optimality.",
+            ],
+            "M3_ASTAR": [
+                "With branching factor b and solution depth d, A* has O(b^d) worst-case time and space.",
+                "A* is complete for finite branching and step costs bounded below by ε > 0; it is optimal with admissible h in tree search and consistent h (or reopening) in graph search.",
+            ],
+        }.get(active_id, [
+            "This is a problem-representation topic rather than one fixed algorithm; complexity depends on the procedure applied.",
+            "Its main advantage is making the required concepts, assumptions, and decision criteria explicit.",
+        ])
     keyword_lines = "\n".join(
         f"- **{keyword}**"
-        for keyword in (examiner_keywords or _fallback_exam_keywords(active_id))
+        for keyword in (examiner_keywords or _fallback_exam_keywords(active_id))[
+            :{5: 4, 8: 5, 10: 6}.get(marks, 6)
+        ]
     )
     complexity_headings = {
         None: "**Complexity / Advantages (1-2 Marks):**",
@@ -950,14 +979,101 @@ def _format_exam_answer(
         ),
     }
     definition_heading, points_heading, example_heading = sections.get(marks, sections[10])
+    point_limit = {5: 3, 8: 5, 10: 6}.get(marks, 6)
     answer = (
         f"{definition_heading}\n- {core_definition}\n\n"
         f"{points_heading}\n"
-        + "\n".join(f"- {point}" for point in key_exam_points)
+        + "\n".join(f"- {point}" for point in key_exam_points[:point_limit])
         + f"\n\n{example_heading}\n- {concrete_example}\n\n"
         f"{style_response}\n\n**Quick Check:**\n- {socratic_question}"
     )
     return answer.strip()
+
+
+def _astar_exam_answer(marks: int, socratic_question: str) -> str:
+    keywords = {
+        5: (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Path Cost g(n)",
+            "Heuristic h(n)",
+            "Admissible Heuristic",
+        ),
+        8: (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Admissible Heuristic",
+            "Consistent / Monotonic Heuristic",
+            "Completeness",
+            "Optimality",
+        ),
+        10: (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Admissible Heuristic",
+            "Consistent / Monotonic Heuristic",
+            "Completeness",
+            "Optimality",
+            "Open & Closed Lists",
+        ),
+    }
+    keyword_section = "**Must-Write Examiner Keywords:**\n" + "\n".join(
+        f"- **{term}**" for term in keywords[marks]
+    )
+    quick_check = f"\n\n**Quick Check:**\n- {socratic_question}"
+
+    if marks == 5:
+        return (
+            "**Definition (1-2M):**\n"
+            "- A* is an informed best-first search algorithm. It scores a frontier node n with f(n) = g(n) + h(n): "
+            "the exact cost from the start plus an estimate of the remaining cost to a goal.\n\n"
+            "**Key Points (2-3M):**\n"
+            "- **g(n)** accumulates edge costs; **h(n)** estimates the remaining cost.\n"
+            "- A* expands the Open-list node with the smallest f(n) and tracks explored nodes in Closed.\n"
+            "- An admissible h never overestimates the true remaining cost; consistency or reopening preserves graph-search optimality.\n\n"
+            "**Short Example (1M):**\n"
+            "- A map app compares two turns: North has g=4 km, h=7 km, f=11; East has g=6 km, h=3 km, f=9. "
+            "It explores East first because its total estimate is lower.\n\n"
+            f"{keyword_section}{quick_check}"
+        )
+    if marks == 8:
+        return (
+            "**Definition (1-2M):**\n"
+            "- A* is an informed best-first graph-search algorithm that ranks frontier nodes by f(n) = g(n) + h(n), "
+            "combining the exact path cost from the start with an estimate of the remaining cost to a goal.\n\n"
+            "**Steps / Algorithm / Subcategories (3-4M):**\n"
+            "- **Step 1:** Put the start node in Open with g(start)=0 and f(start)=h(start); initialize Closed as empty.\n"
+            "- **Step 2:** Remove the Open node with the lowest f value. If it is the goal, reconstruct the path.\n"
+            "- **Step 3:** Otherwise move it to Closed and calculate each successor's tentative g from the edge cost.\n"
+            "- **Step 4:** For a cheaper route, update the successor's parent, g, h, and f; add or update it in Open.\n"
+            "- **Step 5:** Continue until the goal is selected. An admissible h never overestimates; consistency or reopening supports graph-search optimality.\n\n"
+            "**Worked Example (1-2M):**\n"
+            "- From S, route A has g=2 and h=5, so f=7; route B has g=3 and h=2, so f=5. Expand B first.\n"
+            "- If B to G costs 3, then G has g=6, h=0, f=6. The alternative S-A-G costs 2+8=10, so the lower-cost route is S-B-G.\n\n"
+            "**Complexity / Optimality (1M):**\n"
+            "- Worst-case time and space are exponential, commonly O(b^d), because many frontier nodes may be retained.\n"
+            "- A* is complete with finite branching and a positive minimum step cost; admissible h gives optimal tree search, while graph search requires consistency or reopening.\n\n"
+            f"{keyword_section}{quick_check}"
+        )
+    return (
+        "**Definition & Core Principle (2M):**\n"
+        "- A* is an informed best-first graph-search algorithm that orders frontier nodes by f(n) = g(n) + h(n). "
+        "Here, g(n) is the least path cost found from the start and h(n) estimates the remaining cost to a goal. "
+        "It combines accumulated cost with a goal-directed estimate.\n\n"
+        "**Detailed Algorithm / Formula / Syntax / Subcategories (4M):**\n"
+        "- **Step 1:** Initialize Open with start, g(start)=0, f(start)=h(start), Closed empty; record parent links.\n"
+        "- **Step 2:** Pop the lowest-f node. If it is the goal, reconstruct the path through parents and return.\n"
+        "- **Step 3:** Move it to Closed; compute each successor's tentative g as parent g plus edge cost.\n"
+        "- **Step 4:** If g improves, update parent, g, h, and f; insert or update the successor in Open.\n"
+        "- **Step 5:** Ignore costlier routes. Consistent h avoids reopening Closed nodes; admissible but inconsistent h requires reopening when a cheaper path appears.\n"
+        "- **Step 6:** Stop when the goal leaves Open or Open empties. Admissibility is h(n) ≤ h*(n); consistency is h(n) ≤ c(n,n') + h(n'), so f is nondecreasing.\n\n"
+        "**Multi-Step Worked Example / Trace (2M):**\n"
+        "- Let S-A=2 and S-B=3, with h(S)=5, h(A)=5, h(B)=2, h(G)=0. After S expands, Open has A(g=2,h=5,f=7) and B(g=3,h=2,f=5); Closed has S.\n"
+        "- Select B (f=5). With B-G=3, G has g=6,h=0,f=6. Open is G(6), A(7); Closed is S,B.\n"
+        "- Select G: S-B-G costs 6. The alternative S-A-G costs 2+8=10.\n\n"
+        "**Complexity & Advantages / Limitations (2M):**\n"
+        "- For branching factor b and solution depth d, worst-case time and space are O(b^d); the Open and Closed lists can make memory use substantial.\n"
+        "- With finite branching and step costs at least ε>0, A* is complete. It is optimal with admissible h in tree search and consistent h in graph search (or reopening when needed).\n"
+        "- Better heuristics can reduce expansions, but weak heuristics approach uninformed search and memory remains a major limitation.\n\n"
+        f"{keyword_section}{quick_check}"
+    )
 
 
 @app.post("/select-node")
@@ -1403,14 +1519,17 @@ def chat_turn(req: ChatRequest):
                 syllabus_context,
                 marks=exam_marks,
             )
-            reply_text = _format_exam_answer(
-                core_definition,
-                key_exam_points,
-                concrete_example,
-                style_response,
-                socratic_question,
-                exam_marks,
-            )
+            if active_id == "M3_ASTAR" and resolved_language == "en":
+                reply_text = _astar_exam_answer(exam_marks, socratic_question)
+            else:
+                reply_text = _format_exam_answer(
+                    core_definition,
+                    key_exam_points,
+                    concrete_example,
+                    style_response,
+                    socratic_question,
+                    exam_marks,
+                )
         elif definition_followup and resolved_language == "en":
             core_definition, key_exam_points, _ = _definition_followup_content(active_id)
             reply_text = (
