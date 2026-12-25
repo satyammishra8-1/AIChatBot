@@ -377,6 +377,7 @@ export default function App() {
   ]);
   const [input, setInput] = useState("");
   const [answerMode, setAnswerMode] = useState("learn");
+  const [examMarks, setExamMarks] = useState(10);
   const [language, setLanguage] = useState("en");
   const [voiceReply, setVoiceReply] = useState(false);
   const voiceReplyRef = useRef(false);
@@ -627,6 +628,7 @@ export default function App() {
     const textToSend = (overrideText ?? input).trim();
     if (!textToSend || loading) return;
     const answerModeForRequest = answerMode;
+    const examMarksForRequest = examMarks;
 
     const finalDwell = firstKeystrokeRef.current
       ? Date.now() - firstKeystrokeRef.current
@@ -651,6 +653,7 @@ export default function App() {
           student_id: STUDENT_ID,
           message: textToSend,
           answer_mode: answerModeForRequest,
+          marks: answerModeForRequest === "vtu_exam" ? examMarksForRequest : null,
           history,
           dwell_ms: finalDwell,
           backspace_count: backspaceCount,
@@ -1329,49 +1332,65 @@ export default function App() {
               padding: "10px 12px 12px",
             }}
           >
-            <div
-              role="group"
-              aria-label="Answer mode"
-              style={{
-                display: "inline-flex",
-                alignSelf: "flex-start",
-                gap: "3px",
-                padding: "3px",
-                border: "1px solid #334155",
-                borderRadius: "999px",
-                background: "#0f172a",
-              }}
-            >
-              {[
-                { id: "learn", label: "💡 Learning" },
-                { id: "vtu_exam", label: "🎓 VTU Exam" },
-              ].map((mode) => {
-                const selected = answerMode === mode.id;
-                const examSelected = selected && mode.id === "vtu_exam";
-                return (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => setAnswerMode(mode.id)}
-                    style={{
-                      border: "none",
-                      borderRadius: "999px",
-                      padding: "6px 11px",
-                      background: selected ? (examSelected ? "rgba(245, 158, 11, 0.18)" : "rgba(148, 163, 184, 0.16)") : "transparent",
-                      color: selected ? (examSelected ? "#fcd34d" : "#e2e8f0") : "#94a3b8",
-                      boxShadow: examSelected ? "0 0 12px rgba(245, 158, 11, 0.16)" : "none",
-                      fontSize: "11px",
-                      fontWeight: selected ? 700 : 500,
-                      cursor: "pointer",
-                      whiteSpace: "nowrap",
-                      transition: "all 0.25s ease",
-                    }}
-                  >
-                    {mode.label}
-                  </button>
-                );
-              })}
+            <div className="answer-mode-controls">
+              <div
+                role="group"
+                aria-label="Answer mode"
+                style={{
+                  display: "inline-flex",
+                  gap: "3px",
+                  padding: "3px",
+                  border: "1px solid #334155",
+                  borderRadius: "999px",
+                  background: "#0f172a",
+                }}
+              >
+                {[
+                  { id: "learn", label: "💡 Learning" },
+                  { id: "vtu_exam", label: "🎓 VTU Exam" },
+                ].map((mode) => {
+                  const selected = answerMode === mode.id;
+                  const examSelected = selected && mode.id === "vtu_exam";
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setAnswerMode(mode.id)}
+                      style={{
+                        border: "none",
+                        borderRadius: "999px",
+                        padding: "6px 11px",
+                        background: selected ? (examSelected ? "rgba(245, 158, 11, 0.18)" : "rgba(148, 163, 184, 0.16)") : "transparent",
+                        color: selected ? (examSelected ? "#fcd34d" : "#e2e8f0") : "#94a3b8",
+                        boxShadow: examSelected ? "0 0 12px rgba(245, 158, 11, 0.16)" : "none",
+                        fontSize: "11px",
+                        fontWeight: selected ? 700 : 500,
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                        transition: "all 0.25s ease",
+                      }}
+                    >
+                      {mode.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {answerMode === "vtu_exam" && (
+                <div className="exam-marks-selector" role="group" aria-label="Exam answer marks">
+                  {[5, 8, 10].map((marks) => (
+                    <button
+                      key={marks}
+                      type="button"
+                      className={`exam-marks-button${examMarks === marks ? " active" : ""}`}
+                      aria-pressed={examMarks === marks}
+                      onClick={() => setExamMarks(marks)}
+                    >
+                      {marks}M
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div style={{ display: "flex", gap: "8px" }}>
               <button

@@ -198,6 +198,7 @@ class ChatRequest(BaseModel):
     student_id: str = "demo_student_1"
     message: str
     answer_mode: Literal["learn", "vtu_exam"] = "learn"
+    marks: Literal[5, 8, 10] | None = None
     language: Literal["auto", "en", "kn", "hi", "ta", "te"] = "en"
     history: list[dict] = Field(default_factory=list, max_length=4)
     dwell_ms: int = 4000
@@ -718,6 +719,7 @@ def _fallback_exam_content(
     message: str,
     active_id: str,
     syllabus_context: str,
+    max_points: int = 4,
 ) -> tuple[str, list[str], str]:
     relevant = _extract_relevant_sentences(syllabus_context, message, active_id, limit=8)
     source_text = " ".join(item["text"] for item in relevant)
@@ -760,18 +762,18 @@ def _fallback_exam_content(
         ]
         ordered = marked + [sentence for sentence in sentences if sentence not in marked]
         definition = " ".join(ordered[:2])
-        points = ordered[2:6]
+        points = ordered[2:2 + max_points]
         for sentence in sentences:
             clauses = re.split(r";\s*|:\s+|,\s+|\s+(?:and|while|whereas|but)\s+", sentence)
             for clause in clauses:
                 clause = clause.strip(" ,;:")
-                if len(clause) > 25 and clause not in points and len(points) < 4:
+                if len(clause) > 25 and clause not in points and len(points) < max_points:
                     points.append(clause)
         if not points and definition:
             points = [definition]
 
     example = FALLBACK_EXAMPLES[active_id]
-    return definition, points[:4], example
+    return definition, points[:max_points], example
 
 
 def _definition_followup_content(active_id: str) -> tuple[str, list[str], str]:
@@ -869,6 +871,7 @@ def _fallback_exam_style_response(
     active_id: str,
     syllabus_context: str,
     examiner_keywords: list[str] | None = None,
+    marks: int | None = None,
 ) -> str:
     relevant = _extract_relevant_sentences(
         syllabus_context,
@@ -892,12 +895,20 @@ def _fallback_exam_style_response(
         f"- **{keyword}**"
         for keyword in (examiner_keywords or _fallback_exam_keywords(active_id))
     )
-    return (
-        "**Complexity / Advantages (1-2 Marks):**\n"
-        + "\n".join(f"- {point}" for point in complexity_points)
-        + "\n\n**Must-Write Examiner Keywords:**\n"
-        + keyword_lines
-    )
+    complexity_headings = {
+        None: "**Complexity / Advantages (1-2 Marks):**",
+        5: None,
+        8: "**Complexity / Pros-Cons (1M):**",
+        10: "**Complexity & Advantages / Limitations (2M):**",
+    }
+    response_sections = []
+    complexity_heading = complexity_headings.get(marks, complexity_headings[10])
+    if complexity_heading:
+        response_sections.append(
+            complexity_heading + "\n" + "\n".join(f"- {point}" for point in complexity_points)
+        )
+    response_sections.append("**Must-Write Examiner Keywords:**\n" + keyword_lines)
+    return "\n\n".join(response_sections)
 
 
 def _format_pyq_question_list(entries: list[dict[str, object]]) -> str:
@@ -911,6 +922,42 @@ def _format_pyq_question_list(entries: list[dict[str, object]]) -> str:
             f"- **Must-Write Examiner Keywords:** {keywords}",
         ))
     return "\n".join(lines)
+
+
+def _format_exam_answer(
+    core_definition: str,
+    key_exam_points: list[str],
+    concrete_example: str,
+    style_response: str,
+    socratic_question: str,
+    marks: int,
+) -> str:
+    sections = {
+        5: (
+            "**Definition (1-2M):**",
+            "**Key Points (2-3M):**",
+            "**Short Example (1M):**",
+        ),
+        8: (
+            "**Definition (1-2M):**",
+            "**Steps / Algorithm / Subcategories (3-4M):**",
+            "**Worked Example (1-2M):**",
+        ),
+        10: (
+            "**Definition & Core Principle (2M):**",
+            "**Detailed Algorithm / Formula / Syntax / Subcategories (4M):**",
+            "**Multi-Step Worked Example / Trace (2M):**",
+        ),
+    }
+    definition_heading, points_heading, example_heading = sections.get(marks, sections[10])
+    answer = (
+        f"{definition_heading}\n- {core_definition}\n\n"
+        f"{points_heading}\n"
+        + "\n".join(f"- {point}" for point in key_exam_points)
+        + f"\n\n{example_heading}\n- {concrete_example}\n\n"
+        f"{style_response}\n\n**Quick Check:**\n- {socratic_question}"
+    )
+    return answer.strip()
 
 
 @app.post("/select-node")
@@ -930,6 +977,7 @@ def deterministic_tutor_fallback(
     conceptual_question: bool = False,
     style: str = "standard",
     answer_mode: str = "learn",
+    marks: int | None = None,
 ) -> TutorStructuredOutput:
     """Keep tutoring and misconception routing available when OpenAI is unavailable."""
     normalized = message.lower()
@@ -964,10 +1012,12 @@ def deterministic_tutor_fallback(
     concrete_example = ""
     style_response = ""
     if conceptual_question and not jailbreak:
+        fallback_point_limit = {5: 4, 8: 5, 10: 6}.get(marks, 6) if answer_mode == "vtu_exam" else 4
         core_definition, key_exam_points, concrete_example = _fallback_exam_content(
             message,
             active_id,
             syllabus_context,
+            max_points=fallback_point_limit,
         )
         if answer_mode == "vtu_exam":
             keywords = _fallback_exam_keywords(active_id)
@@ -975,7 +1025,11 @@ def deterministic_tutor_fallback(
                 _bold_fallback_exam_point(point, keywords)
                 for point in key_exam_points
             ]
-            style_response = _fallback_exam_style_response(active_id, syllabus_context)
+            style_response = _fallback_exam_style_response(
+                active_id,
+                syllabus_context,
+                marks=marks or 10,
+            )
         else:
             style_response = _fallback_style_response(
                 style,
@@ -1120,6 +1174,7 @@ def chat_turn(req: ChatRequest):
         history=history,
         language=resolved_language,
         answer_mode=req.answer_mode,
+        marks=req.marks,
         user_text=english_query,
     )
     t_pre_llm = time.perf_counter()
@@ -1189,6 +1244,7 @@ def chat_turn(req: ChatRequest):
             conceptual_question=is_conceptual_explanation,
             style=style,
             answer_mode=req.answer_mode,
+            marks=req.marks,
         )
         prompt_tokens = max(1, math.ceil((len(system_prompt.encode("utf-8")) + len(req.message.encode("utf-8"))) / 4))
         used_fallback = True
@@ -1253,7 +1309,8 @@ def chat_turn(req: ChatRequest):
             syllabus_context,
             conceptual_question=True,
             style=style,
-            answer_mode="vtu_exam" if is_pyq_query else req.answer_mode,
+            answer_mode=req.answer_mode,
+            marks=req.marks,
         )
         core_definition = _clean_student_prose(parsed.core_definition)
         if not core_definition and resolved_language == "en":
@@ -1263,10 +1320,19 @@ def chat_turn(req: ChatRequest):
             for point in parsed.key_exam_points
             if _clean_student_prose(point)
         ]
-        point_limit = 5 if is_pyq_query else 6 if style == "detailed_exam" else 4
+        effective_exam_mode = req.answer_mode == "vtu_exam"
+        exam_marks = req.marks or 10
+        point_limit = (
+            {5: 4, 8: 5, 10: 6}[exam_marks]
+            if effective_exam_mode
+            else 5 if is_pyq_query else 6 if style == "detailed_exam" else 4
+        )
         if resolved_language == "en":
             for point in local_content.key_exam_points:
-                target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
+                if effective_exam_mode:
+                    target_points = {5: 4, 8: 5, 10: 6}[exam_marks]
+                else:
+                    target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
                 if len(key_exam_points) >= target_points:
                     break
                 if point not in key_exam_points:
@@ -1289,6 +1355,7 @@ def chat_turn(req: ChatRequest):
                 active_id,
                 syllabus_context,
                 [str(keyword) for keyword in pyq_entries[0]["keywords"]],
+                marks=exam_marks if req.answer_mode == "vtu_exam" else None,
             )
         native_probe_fallbacks = {
             "kn": f"{CURRICULUM[active_id]['title']} ಅನ್ನು ಒಂದು ಉದಾಹರಣೆಯಲ್ಲಿ ನೀವು ಹೇಗೆ ಅನ್ವಯಿಸುತ್ತೀರಿ?",
@@ -1304,14 +1371,26 @@ def chat_turn(req: ChatRequest):
             ) if resolved_language == "en" else native_probe_fallbacks[resolved_language],
         )
         if is_pyq_query and pyq_entries:
+            if req.answer_mode == "vtu_exam":
+                exam_answer = _format_exam_answer(
+                    core_definition,
+                    key_exam_points,
+                    concrete_example,
+                    style_response,
+                    socratic_question,
+                    exam_marks,
+                )
+            else:
+                exam_answer = (
+                    f"**Definition (1-2 Marks):**\n- {core_definition}\n\n"
+                    "**Key Points / Steps (2-4 Marks):**\n"
+                    + "\n".join(f"- {point}" for point in key_exam_points[:5])
+                    + f"\n\n**Worked Example (2 Marks):**\n- {concrete_example}\n\n"
+                    f"{style_response}\n\n**Quick Check:**\n- {socratic_question}"
+                ).strip()
             reply_text = (
                 f"{_format_pyq_question_list(pyq_entries)}\n\n"
-                "**VTU Marking-Scheme Answer:**\n"
-                f"**Definition (1-2 Marks):**\n- {core_definition}\n\n"
-                "**Key Points / Steps (2-4 Marks):**\n"
-                + "\n".join(f"- {point}" for point in key_exam_points[:5])
-                + f"\n\n**Worked Example (2 Marks):**\n- {concrete_example}\n\n"
-                f"{style_response}\n\n**Quick Check:**\n- {socratic_question}"
+                f"**VTU Marking-Scheme Answer:**\n{exam_answer}"
             ).strip()
         elif is_pyq_query:
             reply_text = (
@@ -1319,14 +1398,19 @@ def chat_turn(req: ChatRequest):
                 "- No curated PYQ records are available for this active topic."
             )
         elif req.answer_mode == "vtu_exam":
-            style_response = _fallback_exam_style_response(active_id, syllabus_context)
-            reply_text = (
-                f"**Definition (1-2 Marks):**\n{core_definition}\n\n"
-                "**Key Points / Steps (2-4 Marks):**\n"
-                + "\n".join(f"- {point}" for point in key_exam_points[:5])
-                + f"\n\n**Worked Example (2 Marks):**\n{concrete_example}\n\n"
-                f"{style_response}\n\n**Quick Check:**\n{socratic_question}"
-            ).strip()
+            style_response = _fallback_exam_style_response(
+                active_id,
+                syllabus_context,
+                marks=exam_marks,
+            )
+            reply_text = _format_exam_answer(
+                core_definition,
+                key_exam_points,
+                concrete_example,
+                style_response,
+                socratic_question,
+                exam_marks,
+            )
         elif definition_followup and resolved_language == "en":
             core_definition, key_exam_points, _ = _definition_followup_content(active_id)
             reply_text = (

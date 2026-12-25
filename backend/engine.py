@@ -247,6 +247,7 @@ def build_compressed_prompt(
     language: str = "en",
     answer_mode: str = "learn",
     user_text: str = "",
+    marks: int | None = None,
 ) -> tuple[str, int]:
     """
     Patent Novelty #1: Non-Linear Graph-State Context Compression.
@@ -287,6 +288,27 @@ def build_compressed_prompt(
         if history_lines else ""
     )
 
+    exam_marks = marks if marks in {5, 8, 10} else 10
+    mark_schemes = {
+        5: (
+            "Use exactly these answer sections: **Definition (1-2M)** with crisp textbook wording; "
+            "**Key Points (2-3M)** with 3-4 concise points; **Short Example (1M)** with one brief "
+            "example; and **Must-Write Examiner Keywords** with 4-6 bolded syllabus terms."
+        ),
+        8: (
+            "Use exactly these answer sections: **Definition (1-2M)**; "
+            "**Steps / Algorithm / Subcategories (3-4M)** with 4-5 distinct points; "
+            "**Worked Example (1-2M)**; **Complexity / Pros-Cons (1M)**; and "
+            "**Must-Write Examiner Keywords** with 4-6 bolded syllabus terms."
+        ),
+        10: (
+            "Use exactly these answer sections: **Definition & Core Principle (2M)**; "
+            "**Detailed Algorithm / Formula / Syntax / Subcategories (4M)** with 5-6 distinct points; "
+            "**Multi-Step Worked Example / Trace (2M)**; "
+            "**Complexity & Advantages / Limitations (2M)**; and "
+            "**Must-Write Examiner Keywords** with 4-6 bolded syllabus terms."
+        ),
+    }
     if conceptual_question:
         response_mode = (
             "The latest message requests an explanation. Use recent conversation to resolve omitted topic references "
@@ -303,17 +325,15 @@ def build_compressed_prompt(
         )
         if answer_mode == "vtu_exam":
             response_mode += (
-                " VTU_EXAM answer mode (explanation turns only): Use this semester exam step-marking scheme. "
-                "core_definition must be crisp textbook wording for **Definition (1-2 Marks)**. "
-                "key_exam_points must contain 3-5 distinct **Key Points / Steps (2-4 Marks)** as bullet-ready points "
-                "with bolded examiner keywords. concrete_example must be a relatable example or short trace for "
-                "**Worked Example (2 Marks)**. style_response must contain exactly two bold-headed sections in this "
-                "order, each using bullet lists: **Complexity / Advantages (1-2 Marks):** with exact time/space "
-                "complexity, completeness/optimality, or pros/cons when relevant and supported by VTU_SYLLABUS_REF; "
-                "if not specified there, say so without inventing; then **Must-Write Examiner Keywords:** with "
-                "4-6 distinct syllabus-grounded terms, each bolded. Use only bold (**...**) and bullet-list syntax; "
-                "never use Markdown tables, numbered lists, or raw LaTeX blocks. Keep the one friendly follow-up "
-                "question. These section headings may remain in English when another response language is selected."
+                f" VTU_EXAM answer mode for a {exam_marks}-mark explanation: "
+                f"{mark_schemes[exam_marks]} Put the definition in core_definition, the requested number of "
+                "distinct answer points in key_exam_points, the example in concrete_example, and the complexity "
+                "discussion (only when requested by this mark scheme) plus keyword list in style_response. Give "
+                "exact complexity or pros/cons only when supported by VTU_SYLLABUS_REF; otherwise state that the "
+                "retrieved context does not specify it. "
+                "Use only bold (**...**) and bullet-list syntax; never use Markdown tables, numbered lists, or raw "
+                "LaTeX blocks. Keep the one friendly follow-up question. Section headings may remain in English "
+                "when another response language is selected."
             )
     else:
         response_mode = (
@@ -330,16 +350,26 @@ def build_compressed_prompt(
                 "question. Do not expose a marking-scheme answer."
             )
         elif pyq_entries:
-            response_mode += (
-                " This is a VTU PYQ request. Use VTU_PYQ_REF to list the matched items under "
-                "**Repeated / High-Priority Questions**, with **Marks**, **Priority**, and "
-                "**Must-Write Examiner Keywords** in bullet lists. Then give a crisp **VTU Marking-Scheme Answer** "
-                "for the top-listed question, with the bold headings **Definition (1-2 Marks)**, "
-                "**Key Points / Steps (2-4 Marks)**, **Worked Example (2 Marks)**, "
-                "**Complexity / Advantages (1-2 Marks)**, and **Must-Write Examiner Keywords** in that order. "
-                "Use only bold headings and bullet lists, never tables or numbered lists. Ground claims in "
-                "VTU_SYLLABUS_REF and VTU_PYQ_REF."
-            )
+            if answer_mode == "vtu_exam":
+                response_mode += (
+                    " This is a VTU PYQ request. Use VTU_PYQ_REF to list the matched items under "
+                    "**Repeated / High-Priority Questions**, with **Marks**, **Priority**, and "
+                    f"**Must-Write Examiner Keywords** in bullet lists. Then answer the top-listed question using "
+                    f"the {exam_marks}-mark section structure ({mark_schemes[exam_marks]}) under "
+                    "**VTU Marking-Scheme Answer**. Use only bold headings and bullet lists, never tables or "
+                    "numbered lists. Ground claims in VTU_SYLLABUS_REF and VTU_PYQ_REF."
+                )
+            else:
+                response_mode += (
+                    " This is a VTU PYQ request. Use VTU_PYQ_REF to list the matched items under "
+                    "**Repeated / High-Priority Questions**, with **Marks**, **Priority**, and "
+                    "**Must-Write Examiner Keywords** in bullet lists. Then give a crisp "
+                    "**VTU Marking-Scheme Answer** for the top-listed question, with bold headings for "
+                    "**Definition (1-2 Marks)**, **Key Points / Steps (2-4 Marks)**, **Worked Example (2 Marks)**, "
+                    "**Complexity / Advantages (1-2 Marks)**, and **Must-Write Examiner Keywords** in that order. "
+                    "Use only bold headings and bullet lists, never tables or numbered lists. Ground claims in "
+                    "VTU_SYLLABUS_REF and VTU_PYQ_REF."
+                )
         else:
             response_mode += (
                 " VTU_PYQ_REF has no entries for this active node. Do not invent PYQ listings or historical "
