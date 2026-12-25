@@ -37,6 +37,8 @@ from engine import (
     build_compressed_prompt,
     estimate_full_context_tokens,
     is_syllabus_related,
+    is_pyq_request,
+    get_relevant_pyqs,
 )
 
 load_dotenv()
@@ -195,6 +197,8 @@ def upload_pdf(
 class ChatRequest(BaseModel):
     student_id: str = "demo_student_1"
     message: str
+    answer_mode: Literal["learn", "vtu_exam"] = "learn"
+    marks: Literal[5, 8, 10] | None = None
     language: Literal["auto", "en", "kn", "hi", "ta", "te"] = "en"
     history: list[dict] = Field(default_factory=list, max_length=4)
     dwell_ms: int = 4000
@@ -715,6 +719,7 @@ def _fallback_exam_content(
     message: str,
     active_id: str,
     syllabus_context: str,
+    max_points: int = 4,
 ) -> tuple[str, list[str], str]:
     relevant = _extract_relevant_sentences(syllabus_context, message, active_id, limit=8)
     source_text = " ".join(item["text"] for item in relevant)
@@ -757,18 +762,18 @@ def _fallback_exam_content(
         ]
         ordered = marked + [sentence for sentence in sentences if sentence not in marked]
         definition = " ".join(ordered[:2])
-        points = ordered[2:6]
+        points = ordered[2:2 + max_points]
         for sentence in sentences:
             clauses = re.split(r";\s*|:\s+|,\s+|\s+(?:and|while|whereas|but)\s+", sentence)
             for clause in clauses:
                 clause = clause.strip(" ,;:")
-                if len(clause) > 25 and clause not in points and len(points) < 4:
+                if len(clause) > 25 and clause not in points and len(points) < max_points:
                     points.append(clause)
         if not points and definition:
             points = [definition]
 
     example = FALLBACK_EXAMPLES[active_id]
-    return definition, points[:4], example
+    return definition, points[:max_points], example
 
 
 def _definition_followup_content(active_id: str) -> tuple[str, list[str], str]:
@@ -830,6 +835,247 @@ def _fallback_style_response(
     return ""
 
 
+def _fallback_exam_keywords(active_id: str) -> list[str]:
+    examiner_terms = {
+        "M1_AGENTS": ("Percept Sequence", "Performance Measure", "Sensors", "Actuators", "Rationality"),
+        "M1_PEAS": ("Performance Measure", "Environment", "Actuators", "Sensors", "Task Environment"),
+        "M2_STATE": ("Initial State", "Actions", "Transition Model", "Goal Test", "Path Cost"),
+        "M2_BFS_DFS": ("FIFO Queue", "LIFO Stack", "Completeness", "Optimality", "Branching Factor"),
+        "M2_UCS_IDS": ("Path Cost g(n)", "Priority Queue", "Depth-Limited Search", "Completeness", "Optimality"),
+        "M3_HEURISTIC": ("Heuristic h(n)", "True Cost h*(n)", "Admissibility", "Consistency", "Never Overestimates"),
+        "M3_ASTAR": (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Admissible Heuristic",
+            "Consistent / Monotonic Heuristic",
+            "Completeness",
+            "Optimality",
+            "Open & Closed Lists",
+        ),
+        "M3_LOCAL": ("Evaluation Function", "Local Maximum", "Plateau", "Simulated Annealing", "Temperature Schedule"),
+        "M4_PROP_LOGIC": ("Proposition", "Logical Connectives", "Implication", "Modus Ponens", "Inference"),
+        "M4_WUMPUS": ("Knowledge Base", "TELL", "ASK", "Percepts", "Breeze", "Stench"),
+        "M4_FOL_SYNTAX": ("Predicate", "Constant", "Variable", "Function", "Universal Quantifier", "Existential Quantifier"),
+        "M4_UNIFY": ("Substitution", "Most General Unifier", "Unification", "Forward Chaining", "Data-Driven Inference"),
+        "M5_BACKWARD": ("Goal-Driven Search", "Query", "Rule", "Unification", "Subgoals", "AND-OR Search"),
+        "M5_RESOLUTION": ("Conjunctive Normal Form", "Skolemization", "Negated Query", "Unification", "Resolution", "Empty Clause"),
+        "M5_PLANNING": ("STRIPS", "Initial State", "Goal State", "Preconditions", "Effects", "Action Schema"),
+    }
+    return list(examiner_terms.get(active_id, ("Definition", "Key Principle", "Example", "Application"))[:6])
+
+
+def _bold_fallback_exam_point(point: str, keywords: list[str]) -> str:
+    for keyword in keywords:
+        match = re.search(re.escape(keyword), point, re.IGNORECASE)
+        if match:
+            return f"{point[:match.start()]}**{match.group(0)}**{point[match.end():]}"
+
+    stop_words = {"a", "an", "and", "as", "by", "for", "from", "in", "is", "it", "of", "on", "or", "the", "to", "uses", "with"}
+    for match in re.finditer(r"\b[A-Za-z][A-Za-z0-9*-]*\b", point):
+        if match.group(0).casefold() not in stop_words and len(match.group(0)) > 2:
+            return f"{point[:match.start()]}**{match.group(0)}**{point[match.end():]}"
+    return point
+
+
+def _fallback_exam_style_response(
+    active_id: str,
+    syllabus_context: str,
+    examiner_keywords: list[str] | None = None,
+    marks: int | None = None,
+) -> str:
+    relevant = _extract_relevant_sentences(
+        syllabus_context,
+        CURRICULUM[active_id]["title"],
+        active_id,
+        limit=8,
+    )
+    complexity_terms = re.compile(
+        r"\b(?:O\s*\(|time complexity|space complexity|complete|completeness|optimal|optimality|"
+        r"advantage|disadvantage|trade-off)\b",
+        re.IGNORECASE,
+    )
+    complexity_points = [
+        item["text"] for item in relevant if complexity_terms.search(item["text"])
+    ][:2]
+    if not complexity_points:
+        complexity_points = {
+            "M2_BFS_DFS": [
+                "Breadth-first search takes O(b^(d+1)) time and space; it is complete for finite branching and optimal when step costs are equal.",
+                "Depth-first search takes O(b^m) time and O(bm) space; it is not generally optimal and can fail on infinite paths.",
+            ],
+            "M2_UCS_IDS": [
+                "Uniform-cost search is complete when each step cost is at least a positive ε and is optimal for nonnegative costs.",
+                "Iterative deepening uses O(bd) space and O(b^d) time; it is complete and optimal for equal step costs.",
+            ],
+            "M3_HEURISTIC": [
+                "Admissibility requires h(n) ≤ h*(n); consistency requires h(n) ≤ c(n,n') + h(n').",
+                "A heuristic guides informed search; its quality affects search effort, while admissibility protects optimality.",
+            ],
+            "M3_ASTAR": [
+                "With branching factor b and solution depth d, A* has O(b^d) worst-case time and space.",
+                "A* is complete for finite branching and step costs bounded below by ε > 0; it is optimal with admissible h in tree search and consistent h (or reopening) in graph search.",
+            ],
+        }.get(active_id, [
+            "This is a problem-representation topic rather than one fixed algorithm; complexity depends on the procedure applied.",
+            "Its main advantage is making the required concepts, assumptions, and decision criteria explicit.",
+        ])
+    keyword_lines = "\n".join(
+        f"- **{keyword}**"
+        for keyword in (examiner_keywords or _fallback_exam_keywords(active_id))[
+            :{5: 4, 8: 5, 10: 6}.get(marks, 6)
+        ]
+    )
+    complexity_headings = {
+        None: "**Complexity / Advantages (1-2 Marks):**",
+        5: None,
+        8: "**Complexity / Pros-Cons (1M):**",
+        10: "**Complexity & Advantages / Limitations (2M):**",
+    }
+    response_sections = []
+    complexity_heading = complexity_headings.get(marks, complexity_headings[10])
+    if complexity_heading:
+        response_sections.append(
+            complexity_heading + "\n" + "\n".join(f"- {point}" for point in complexity_points)
+        )
+    response_sections.append("**Must-Write Examiner Keywords:**\n" + keyword_lines)
+    return "\n\n".join(response_sections)
+
+
+def _format_pyq_question_list(entries: list[dict[str, object]]) -> str:
+    lines = ["**Repeated / High-Priority Questions:**"]
+    for entry in entries:
+        asked_in = ", ".join(str(label) for label in entry["asked_in"])
+        keywords = ", ".join(f"**{str(keyword)}**" for keyword in entry["keywords"])
+        lines.extend((
+            f"- **Question:** {entry['question']}",
+            f"- **Marks:** {entry['marks']} / **Priority:** {entry['repeat_priority']} / **Asked In:** {asked_in}",
+            f"- **Must-Write Examiner Keywords:** {keywords}",
+        ))
+    return "\n".join(lines)
+
+
+def _format_exam_answer(
+    core_definition: str,
+    key_exam_points: list[str],
+    concrete_example: str,
+    style_response: str,
+    socratic_question: str,
+    marks: int,
+) -> str:
+    sections = {
+        5: (
+            "**Definition (1-2M):**",
+            "**Key Points (2-3M):**",
+            "**Short Example (1M):**",
+        ),
+        8: (
+            "**Definition (1-2M):**",
+            "**Steps / Algorithm / Subcategories (3-4M):**",
+            "**Worked Example (1-2M):**",
+        ),
+        10: (
+            "**Definition & Core Principle (2M):**",
+            "**Detailed Algorithm / Formula / Syntax / Subcategories (4M):**",
+            "**Multi-Step Worked Example / Trace (2M):**",
+        ),
+    }
+    definition_heading, points_heading, example_heading = sections.get(marks, sections[10])
+    point_limit = {5: 3, 8: 5, 10: 6}.get(marks, 6)
+    answer = (
+        f"{definition_heading}\n- {core_definition}\n\n"
+        f"{points_heading}\n"
+        + "\n".join(f"- {point}" for point in key_exam_points[:point_limit])
+        + f"\n\n{example_heading}\n- {concrete_example}\n\n"
+        f"{style_response}\n\n**Quick Check:**\n- {socratic_question}"
+    )
+    return answer.strip()
+
+
+def _astar_exam_answer(marks: int, socratic_question: str) -> str:
+    keywords = {
+        5: (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Path Cost g(n)",
+            "Heuristic h(n)",
+            "Admissible Heuristic",
+        ),
+        8: (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Admissible Heuristic",
+            "Consistent / Monotonic Heuristic",
+            "Completeness",
+            "Optimality",
+        ),
+        10: (
+            "Evaluation Function f(n) = g(n) + h(n)",
+            "Admissible Heuristic",
+            "Consistent / Monotonic Heuristic",
+            "Completeness",
+            "Optimality",
+            "Open & Closed Lists",
+        ),
+    }
+    keyword_section = "**Must-Write Examiner Keywords:**\n" + "\n".join(
+        f"- **{term}**" for term in keywords[marks]
+    )
+    quick_check = f"\n\n**Quick Check:**\n- {socratic_question}"
+
+    if marks == 5:
+        return (
+            "**Definition (1-2M):**\n"
+            "- A* is an informed best-first search algorithm. It scores a frontier node n with f(n) = g(n) + h(n): "
+            "the exact cost from the start plus an estimate of the remaining cost to a goal.\n\n"
+            "**Key Points (2-3M):**\n"
+            "- **g(n)** accumulates edge costs; **h(n)** estimates the remaining cost.\n"
+            "- A* expands the Open-list node with the smallest f(n) and tracks explored nodes in Closed.\n"
+            "- An admissible h never overestimates the true remaining cost; consistency or reopening preserves graph-search optimality.\n\n"
+            "**Short Example (1M):**\n"
+            "- A map app compares two turns: North has g=4 km, h=7 km, f=11; East has g=6 km, h=3 km, f=9. "
+            "It explores East first because its total estimate is lower.\n\n"
+            f"{keyword_section}{quick_check}"
+        )
+    if marks == 8:
+        return (
+            "**Definition (1-2M):**\n"
+            "- A* is an informed best-first graph-search algorithm that ranks frontier nodes by f(n) = g(n) + h(n), "
+            "combining the exact path cost from the start with an estimate of the remaining cost to a goal.\n\n"
+            "**Steps / Algorithm / Subcategories (3-4M):**\n"
+            "- **Step 1:** Put the start node in Open with g(start)=0 and f(start)=h(start); initialize Closed as empty.\n"
+            "- **Step 2:** Remove the Open node with the lowest f value. If it is the goal, reconstruct the path.\n"
+            "- **Step 3:** Otherwise move it to Closed and calculate each successor's tentative g from the edge cost.\n"
+            "- **Step 4:** For a cheaper route, update the successor's parent, g, h, and f; add or update it in Open.\n"
+            "- **Step 5:** Continue until the goal is selected. An admissible h never overestimates; consistency or reopening supports graph-search optimality.\n\n"
+            "**Worked Example (1-2M):**\n"
+            "- From S, route A has g=2 and h=5, so f=7; route B has g=3 and h=2, so f=5. Expand B first.\n"
+            "- If B to G costs 3, then G has g=6, h=0, f=6. The alternative S-A-G costs 2+8=10, so the lower-cost route is S-B-G.\n\n"
+            "**Complexity / Optimality (1M):**\n"
+            "- Worst-case time and space are exponential, commonly O(b^d), because many frontier nodes may be retained.\n"
+            "- A* is complete with finite branching and a positive minimum step cost; admissible h gives optimal tree search, while graph search requires consistency or reopening.\n\n"
+            f"{keyword_section}{quick_check}"
+        )
+    return (
+        "**Definition & Core Principle (2M):**\n"
+        "- A* is an informed best-first graph-search algorithm that orders frontier nodes by f(n) = g(n) + h(n). "
+        "Here, g(n) is the least path cost found from the start and h(n) estimates the remaining cost to a goal. "
+        "It combines accumulated cost with a goal-directed estimate.\n\n"
+        "**Detailed Algorithm / Formula / Syntax / Subcategories (4M):**\n"
+        "- **Step 1:** Initialize Open with start, g(start)=0, f(start)=h(start), Closed empty; record parent links.\n"
+        "- **Step 2:** Pop the lowest-f node. If it is the goal, reconstruct the path through parents and return.\n"
+        "- **Step 3:** Move it to Closed; compute each successor's tentative g as parent g plus edge cost.\n"
+        "- **Step 4:** If g improves, update parent, g, h, and f; insert or update the successor in Open.\n"
+        "- **Step 5:** Ignore costlier routes. Consistent h avoids reopening Closed nodes; admissible but inconsistent h requires reopening when a cheaper path appears.\n"
+        "- **Step 6:** Stop when the goal leaves Open or Open empties. Admissibility is h(n) ≤ h*(n); consistency is h(n) ≤ c(n,n') + h(n'), so f is nondecreasing.\n\n"
+        "**Multi-Step Worked Example / Trace (2M):**\n"
+        "- Let S-A=2 and S-B=3, with h(S)=5, h(A)=5, h(B)=2, h(G)=0. After S expands, Open has A(g=2,h=5,f=7) and B(g=3,h=2,f=5); Closed has S.\n"
+        "- Select B (f=5). With B-G=3, G has g=6,h=0,f=6. Open is G(6), A(7); Closed is S,B.\n"
+        "- Select G: S-B-G costs 6. The alternative S-A-G costs 2+8=10.\n\n"
+        "**Complexity & Advantages / Limitations (2M):**\n"
+        "- For branching factor b and solution depth d, worst-case time and space are O(b^d); the Open and Closed lists can make memory use substantial.\n"
+        "- With finite branching and step costs at least ε>0, A* is complete. It is optimal with admissible h in tree search and consistent h in graph search (or reopening when needed).\n"
+        "- Better heuristics can reduce expansions, but weak heuristics approach uninformed search and memory remains a major limitation.\n\n"
+        f"{keyword_section}{quick_check}"
+    )
+
+
 @app.post("/select-node")
 def select_node(req: SelectNodeRequest):
     if req.node_id not in CURRICULUM:
@@ -846,6 +1092,8 @@ def deterministic_tutor_fallback(
     syllabus_context: str,
     conceptual_question: bool = False,
     style: str = "standard",
+    answer_mode: str = "learn",
+    marks: int | None = None,
 ) -> TutorStructuredOutput:
     """Keep tutoring and misconception routing available when OpenAI is unavailable."""
     normalized = message.lower()
@@ -880,19 +1128,33 @@ def deterministic_tutor_fallback(
     concrete_example = ""
     style_response = ""
     if conceptual_question and not jailbreak:
+        fallback_point_limit = {5: 4, 8: 5, 10: 6}.get(marks, 6) if answer_mode == "vtu_exam" else 4
         core_definition, key_exam_points, concrete_example = _fallback_exam_content(
             message,
             active_id,
             syllabus_context,
+            max_points=fallback_point_limit,
         )
-        style_response = _fallback_style_response(
-            style,
-            message,
-            active_id,
-            core_definition,
-            key_exam_points,
-            concrete_example,
-        )
+        if answer_mode == "vtu_exam":
+            keywords = _fallback_exam_keywords(active_id)
+            key_exam_points = [
+                _bold_fallback_exam_point(point, keywords)
+                for point in key_exam_points
+            ]
+            style_response = _fallback_exam_style_response(
+                active_id,
+                syllabus_context,
+                marks=marks or 10,
+            )
+        else:
+            style_response = _fallback_style_response(
+                style,
+                message,
+                active_id,
+                core_definition,
+                key_exam_points,
+                concrete_example,
+            )
         reply = TOPIC_PROBES.get(
             active_id,
             f"Can you apply the idea from {CURRICULUM[active_id]['title']} to a concrete example?",
@@ -925,6 +1187,7 @@ def chat_turn(req: ChatRequest):
     t0 = time.perf_counter()
     resolved_language = _resolve_language(req.message, req.language)
     english_query = _normalize_query_to_english(req.message, resolved_language)
+    is_pyq_query = is_pyq_request(english_query)
 
     # 1. Load 15-node student DAG from MongoDB (or in-memory fallback)
     dag_doc = get_or_create_student_dag(req.student_id)
@@ -940,15 +1203,26 @@ def chat_turn(req: ChatRequest):
     )
     # Style-only follow-ups explain the active topic; they must not switch
     # nodes or be counted as attempts at the pending Quick Check.
-    is_concept_question = _is_concept_question(english_query) or is_conceptual_explanation
+    is_concept_question = (
+        _is_concept_question(english_query)
+        or is_conceptual_explanation
+        or is_pyq_query
+    )
     topic_node = _topic_for_concept_question(english_query)
+    if topic_node is None and is_pyq_query:
+        topic_node = _topic_for_concept_question(
+            f"What are the important questions for {english_query}"
+        )
     if topic_node:
         _activate_node(dag_doc, topic_node)
         save_student_dag(req.student_id, dag_doc)
     active_id = dag_doc["active_node"]
     active_node = dag_doc["nodes"][active_id]
+    pyq_entries = get_relevant_pyqs(english_query, active_id) if is_pyq_query else []
+    if is_pyq_query:
+        is_conceptual_explanation = active_node["mastery"] >= 0.80
 
-    if not is_syllabus_related(english_query, contextual_followup):
+    if not is_syllabus_related(english_query, contextual_followup) and not is_pyq_query:
         reply_text = (
             "⚠️ **Out of Syllabus / Reference:** This question is not related to your "
             "**VTU BCS515B** syllabus or textbook references.\n\n"
@@ -977,6 +1251,7 @@ def chat_turn(req: ChatRequest):
         return {
             "reply": reply_text,
             "language": resolved_language,
+            "answer_mode": "vtu_exam" if is_pyq_query else req.answer_mode,
             "response_mode": "guardrail",
             "used_model": "syllabus_guardrail",
             "fallback_reason": None,
@@ -1014,6 +1289,9 @@ def chat_turn(req: ChatRequest):
         style=style,
         history=history,
         language=resolved_language,
+        answer_mode=req.answer_mode,
+        marks=req.marks,
+        user_text=english_query,
     )
     t_pre_llm = time.perf_counter()
 
@@ -1081,6 +1359,8 @@ def chat_turn(req: ChatRequest):
             syllabus_context,
             conceptual_question=is_conceptual_explanation,
             style=style,
+            answer_mode=req.answer_mode,
+            marks=req.marks,
         )
         prompt_tokens = max(1, math.ceil((len(system_prompt.encode("utf-8")) + len(req.message.encode("utf-8"))) / 4))
         used_fallback = True
@@ -1145,6 +1425,8 @@ def chat_turn(req: ChatRequest):
             syllabus_context,
             conceptual_question=True,
             style=style,
+            answer_mode=req.answer_mode,
+            marks=req.marks,
         )
         core_definition = _clean_student_prose(parsed.core_definition)
         if not core_definition and resolved_language == "en":
@@ -1154,21 +1436,43 @@ def chat_turn(req: ChatRequest):
             for point in parsed.key_exam_points
             if _clean_student_prose(point)
         ]
-        point_limit = 6 if style == "detailed_exam" else 4
+        effective_exam_mode = req.answer_mode == "vtu_exam"
+        exam_marks = req.marks or 10
+        point_limit = (
+            {5: 4, 8: 5, 10: 6}[exam_marks]
+            if effective_exam_mode
+            else 5 if is_pyq_query else 6 if style == "detailed_exam" else 4
+        )
         if resolved_language == "en":
             for point in local_content.key_exam_points:
-                target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
+                if effective_exam_mode:
+                    target_points = {5: 4, 8: 5, 10: 6}[exam_marks]
+                else:
+                    target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
                 if len(key_exam_points) >= target_points:
                     break
                 if point not in key_exam_points:
                     key_exam_points.append(point)
         key_exam_points = key_exam_points[:point_limit]
+        if req.answer_mode == "vtu_exam" or is_pyq_query:
+            exam_keywords = _fallback_exam_keywords(active_id)
+            key_exam_points = [
+                point if "**" in point else _bold_fallback_exam_point(point, exam_keywords)
+                for point in key_exam_points
+            ]
         concrete_example = _clean_student_prose(parsed.concrete_example)
         if not concrete_example and resolved_language == "en":
             concrete_example = local_content.concrete_example
         style_response = _strip_raw_italics(parsed.style_response).strip()
         if not style_response and resolved_language == "en":
             style_response = local_content.style_response
+        if is_pyq_query and resolved_language == "en" and pyq_entries:
+            style_response = _fallback_exam_style_response(
+                active_id,
+                syllabus_context,
+                [str(keyword) for keyword in pyq_entries[0]["keywords"]],
+                marks=exam_marks if req.answer_mode == "vtu_exam" else None,
+            )
         native_probe_fallbacks = {
             "kn": f"{CURRICULUM[active_id]['title']} ಅನ್ನು ಒಂದು ಉದಾಹರಣೆಯಲ್ಲಿ ನೀವು ಹೇಗೆ ಅನ್ವಯಿಸುತ್ತೀರಿ?",
             "hi": f"आप {CURRICULUM[active_id]['title']} को किसी उदाहरण में कैसे लागू करेंगे?",
@@ -1182,7 +1486,51 @@ def chat_turn(req: ChatRequest):
                 f"Can you apply {CURRICULUM[active_id]['title']} to a concrete example?",
             ) if resolved_language == "en" else native_probe_fallbacks[resolved_language],
         )
-        if definition_followup and resolved_language == "en":
+        if is_pyq_query and pyq_entries:
+            if req.answer_mode == "vtu_exam":
+                exam_answer = _format_exam_answer(
+                    core_definition,
+                    key_exam_points,
+                    concrete_example,
+                    style_response,
+                    socratic_question,
+                    exam_marks,
+                )
+            else:
+                exam_answer = (
+                    f"**Definition (1-2 Marks):**\n- {core_definition}\n\n"
+                    "**Key Points / Steps (2-4 Marks):**\n"
+                    + "\n".join(f"- {point}" for point in key_exam_points[:5])
+                    + f"\n\n**Worked Example (2 Marks):**\n- {concrete_example}\n\n"
+                    f"{style_response}\n\n**Quick Check:**\n- {socratic_question}"
+                ).strip()
+            reply_text = (
+                f"{_format_pyq_question_list(pyq_entries)}\n\n"
+                f"**VTU Marking-Scheme Answer:**\n{exam_answer}"
+            ).strip()
+        elif is_pyq_query:
+            reply_text = (
+                "**PYQ Availability:**\n"
+                "- No curated PYQ records are available for this active topic."
+            )
+        elif req.answer_mode == "vtu_exam":
+            style_response = _fallback_exam_style_response(
+                active_id,
+                syllabus_context,
+                marks=exam_marks,
+            )
+            if active_id == "M3_ASTAR" and resolved_language == "en":
+                reply_text = _astar_exam_answer(exam_marks, socratic_question)
+            else:
+                reply_text = _format_exam_answer(
+                    core_definition,
+                    key_exam_points,
+                    concrete_example,
+                    style_response,
+                    socratic_question,
+                    exam_marks,
+                )
+        elif definition_followup and resolved_language == "en":
             core_definition, key_exam_points, _ = _definition_followup_content(active_id)
             reply_text = (
                 f"**{ 'VTU Exam Definition' if resolved_language == 'en' else simple_label }:**\n{core_definition}\n\n"
@@ -1297,6 +1645,7 @@ def chat_turn(req: ChatRequest):
         "token_savings_pct": token_savings_pct,
         "cpu_overhead_ms": cpu_overhead_ms,
         "sources": _source_metadata(syllabus_context) if is_conceptual_explanation else [],
+        "answer_mode": "vtu_exam" if is_pyq_query else req.answer_mode,
         "nodes": dag_doc["nodes"],
     }
 

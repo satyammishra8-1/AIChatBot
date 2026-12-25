@@ -1,4 +1,4 @@
-# Team Guide: How to Work on This Repo
+# Team Guide: How to contribute in the project.
 
 ## 1. First-Time Setup
 1. Clone the repo:
