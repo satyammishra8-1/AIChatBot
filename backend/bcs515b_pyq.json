@@ -1,0 +1,133 @@
+{
+  "M1_AGENTS": [
+    {
+      "question": "Define a rational agent and explain how it selects actions using its percept sequence and performance measure.",
+      "marks": 8,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "VTU Exam"],
+      "keywords": ["Rational Agent", "Percept Sequence", "Performance Measure", "Sensors", "Actuators"]
+    },
+    {
+      "question": "Explain the four approaches to Artificial Intelligence and distinguish acting rationally from thinking rationally.",
+      "marks": 6,
+      "repeat_priority": "Medium",
+      "asked_in": ["Model Paper"],
+      "keywords": ["Thinking Humanly", "Acting Humanly", "Thinking Rationally", "Acting Rationally"]
+    }
+  ],
+  "M1_PEAS": [
+    {
+      "question": "Explain the PEAS description for an autonomous taxi and classify its task environment.",
+      "marks": 8,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "Model Paper"],
+      "keywords": ["Performance Measure", "Environment", "Actuators", "Sensors", "Task Environment"]
+    }
+  ],
+  "M2_STATE": [
+    {
+      "question": "Formulate a search problem using the initial state, actions, transition model, goal test, and path cost.",
+      "marks": 6,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "VTU Exam"],
+      "keywords": ["Initial State", "Actions", "Transition Model", "Goal Test", "Path Cost"]
+    }
+  ],
+  "M2_BFS_DFS": [
+    {
+      "question": "Compare Breadth-First Search and Depth-First Search in terms of data structure, completeness, optimality, time, and space.",
+      "marks": 10,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "Model Paper"],
+      "keywords": ["FIFO Queue", "LIFO Stack", "Completeness", "Optimality", "Time and Space Complexity"]
+    }
+  ],
+  "M2_UCS_IDS": [
+    {
+      "question": "Explain Uniform-Cost Search and Iterative Deepening Search, including their completeness, optimality, and space requirements.",
+      "marks": 8,
+      "repeat_priority": "Medium",
+      "asked_in": ["VTU Exam", "Model Paper"],
+      "keywords": ["Path Cost g(n)", "Priority Queue", "Depth-Limited Search", "Completeness", "Optimality"]
+    }
+  ],
+  "M3_HEURISTIC": [
+    {
+      "question": "Define an admissible heuristic and explain its role in informed search.",
+      "marks": 6,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "VTU Exam"],
+      "keywords": ["Heuristic h(n)", "Admissibility", "Never Overestimates", "True Cost h*(n)"]
+    }
+  ],
+  "M3_ASTAR": [
+    {
+      "question": "Explain the A* search algorithm using f(n) = g(n) + h(n), and trace its node selection on a search graph.",
+      "marks": 10,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "VTU Exam"],
+      "keywords": ["Evaluation Function", "Path Cost g(n)", "Heuristic h(n)", "Admissible Heuristic", "Optimality"]
+    },
+    {
+      "question": "State the conditions under which A* is complete and optimal, and explain the role of an admissible heuristic.",
+      "marks": 8,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "Model Paper"],
+      "keywords": ["Completeness", "Optimality", "Admissible Heuristic", "Nonnegative Step Costs"]
+    }
+  ],
+  "M4_PROP_LOGIC": [
+    {
+      "question": "Explain propositional logic connectives and demonstrate Modus Ponens with a suitable inference.",
+      "marks": 8,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "VTU Exam"],
+      "keywords": ["Proposition", "Logical Connectives", "Implication", "Modus Ponens", "Inference"]
+    }
+  ],
+  "M4_WUMPUS": [
+    {
+      "question": "Describe the Wumpus World as a knowledge-based agent problem and explain how percepts support inference.",
+      "marks": 8,
+      "repeat_priority": "Medium",
+      "asked_in": ["VTU Exam", "Model Paper"],
+      "keywords": ["Knowledge Base", "TELL", "ASK", "Breeze", "Stench"]
+    }
+  ],
+  "M4_UNIFY": [
+    {
+      "question": "Explain unification, the Most General Unifier, and forward chaining with a suitable example.",
+      "marks": 10,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "Model Paper"],
+      "keywords": ["UNIFY", "Most General Unifier", "Substitution", "Forward Chaining", "Data-Driven"]
+    }
+  ],
+  "M5_BACKWARD": [
+    {
+      "question": "Explain backward chaining in First-Order Logic and trace how a query is proved using subgoals.",
+      "marks": 8,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "VTU Exam"],
+      "keywords": ["Goal-Driven", "Query Goal", "Unification", "Subgoals", "AND-OR Search"]
+    }
+  ],
+  "M5_RESOLUTION": [
+    {
+      "question": "Explain resolution refutation and outline the conversion of First-Order Logic sentences to Conjunctive Normal Form.",
+      "marks": 10,
+      "repeat_priority": "High",
+      "asked_in": ["Repeated", "Model Paper"],
+      "keywords": ["Negated Query", "Conjunctive Normal Form", "Skolemization", "Resolution", "Empty Clause"]
+    }
+  ],
+  "M5_PLANNING": [
+    {
+      "question": "Describe classical planning using STRIPS action schemas, preconditions, effects, initial state, and goal state.",
+      "marks": 8,
+      "repeat_priority": "Medium",
+      "asked_in": ["VTU Exam", "Model Paper"],
+      "keywords": ["STRIPS", "Initial State", "Goal State", "Preconditions", "Effects"]
+    }
+  ]
+}

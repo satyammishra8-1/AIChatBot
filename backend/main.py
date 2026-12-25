@@ -37,6 +37,8 @@ from engine import (
     build_compressed_prompt,
     estimate_full_context_tokens,
     is_syllabus_related,
+    is_pyq_request,
+    get_relevant_pyqs,
 )
 
 load_dotenv()
@@ -863,7 +865,11 @@ def _bold_fallback_exam_point(point: str, keywords: list[str]) -> str:
     return point
 
 
-def _fallback_exam_style_response(active_id: str, syllabus_context: str) -> str:
+def _fallback_exam_style_response(
+    active_id: str,
+    syllabus_context: str,
+    examiner_keywords: list[str] | None = None,
+) -> str:
     relevant = _extract_relevant_sentences(
         syllabus_context,
         CURRICULUM[active_id]["title"],
@@ -883,7 +889,8 @@ def _fallback_exam_style_response(active_id: str, syllabus_context: str) -> str:
             "The retrieved VTU context does not specify a time/space bound or additional advantage for this topic."
         ]
     keyword_lines = "\n".join(
-        f"- **{keyword}**" for keyword in _fallback_exam_keywords(active_id)
+        f"- **{keyword}**"
+        for keyword in (examiner_keywords or _fallback_exam_keywords(active_id))
     )
     return (
         "**Complexity / Advantages (1-2 Marks):**\n"
@@ -891,6 +898,19 @@ def _fallback_exam_style_response(active_id: str, syllabus_context: str) -> str:
         + "\n\n**Must-Write Examiner Keywords:**\n"
         + keyword_lines
     )
+
+
+def _format_pyq_question_list(entries: list[dict[str, object]]) -> str:
+    lines = ["**Repeated / High-Priority Questions:**"]
+    for entry in entries:
+        asked_in = ", ".join(str(label) for label in entry["asked_in"])
+        keywords = ", ".join(f"**{str(keyword)}**" for keyword in entry["keywords"])
+        lines.extend((
+            f"- **Question:** {entry['question']}",
+            f"- **Marks:** {entry['marks']} / **Priority:** {entry['repeat_priority']} / **Asked In:** {asked_in}",
+            f"- **Must-Write Examiner Keywords:** {keywords}",
+        ))
+    return "\n".join(lines)
 
 
 @app.post("/select-node")
@@ -997,6 +1017,7 @@ def chat_turn(req: ChatRequest):
     t0 = time.perf_counter()
     resolved_language = _resolve_language(req.message, req.language)
     english_query = _normalize_query_to_english(req.message, resolved_language)
+    is_pyq_query = is_pyq_request(english_query)
 
     # 1. Load 15-node student DAG from MongoDB (or in-memory fallback)
     dag_doc = get_or_create_student_dag(req.student_id)
@@ -1012,15 +1033,26 @@ def chat_turn(req: ChatRequest):
     )
     # Style-only follow-ups explain the active topic; they must not switch
     # nodes or be counted as attempts at the pending Quick Check.
-    is_concept_question = _is_concept_question(english_query) or is_conceptual_explanation
+    is_concept_question = (
+        _is_concept_question(english_query)
+        or is_conceptual_explanation
+        or is_pyq_query
+    )
     topic_node = _topic_for_concept_question(english_query)
+    if topic_node is None and is_pyq_query:
+        topic_node = _topic_for_concept_question(
+            f"What are the important questions for {english_query}"
+        )
     if topic_node:
         _activate_node(dag_doc, topic_node)
         save_student_dag(req.student_id, dag_doc)
     active_id = dag_doc["active_node"]
     active_node = dag_doc["nodes"][active_id]
+    pyq_entries = get_relevant_pyqs(english_query, active_id) if is_pyq_query else []
+    if is_pyq_query:
+        is_conceptual_explanation = active_node["mastery"] >= 0.80
 
-    if not is_syllabus_related(english_query, contextual_followup):
+    if not is_syllabus_related(english_query, contextual_followup) and not is_pyq_query:
         reply_text = (
             "⚠️ **Out of Syllabus / Reference:** This question is not related to your "
             "**VTU BCS515B** syllabus or textbook references.\n\n"
@@ -1049,7 +1081,7 @@ def chat_turn(req: ChatRequest):
         return {
             "reply": reply_text,
             "language": resolved_language,
-            "answer_mode": req.answer_mode,
+            "answer_mode": "vtu_exam" if is_pyq_query else req.answer_mode,
             "response_mode": "guardrail",
             "used_model": "syllabus_guardrail",
             "fallback_reason": None,
@@ -1088,6 +1120,7 @@ def chat_turn(req: ChatRequest):
         history=history,
         language=resolved_language,
         answer_mode=req.answer_mode,
+        user_text=english_query,
     )
     t_pre_llm = time.perf_counter()
 
@@ -1220,7 +1253,7 @@ def chat_turn(req: ChatRequest):
             syllabus_context,
             conceptual_question=True,
             style=style,
-            answer_mode=req.answer_mode,
+            answer_mode="vtu_exam" if is_pyq_query else req.answer_mode,
         )
         core_definition = _clean_student_prose(parsed.core_definition)
         if not core_definition and resolved_language == "en":
@@ -1230,7 +1263,7 @@ def chat_turn(req: ChatRequest):
             for point in parsed.key_exam_points
             if _clean_student_prose(point)
         ]
-        point_limit = 6 if style == "detailed_exam" else 4
+        point_limit = 5 if is_pyq_query else 6 if style == "detailed_exam" else 4
         if resolved_language == "en":
             for point in local_content.key_exam_points:
                 target_points = 6 if style == "detailed_exam" else 4 if active_id == "M1_AGENTS" and re.search(r"\b(?:ai|artificial intelligence)\b", req.message, re.IGNORECASE) else 3
@@ -1239,7 +1272,7 @@ def chat_turn(req: ChatRequest):
                 if point not in key_exam_points:
                     key_exam_points.append(point)
         key_exam_points = key_exam_points[:point_limit]
-        if req.answer_mode == "vtu_exam":
+        if req.answer_mode == "vtu_exam" or is_pyq_query:
             exam_keywords = _fallback_exam_keywords(active_id)
             key_exam_points = [
                 point if "**" in point else _bold_fallback_exam_point(point, exam_keywords)
@@ -1251,6 +1284,12 @@ def chat_turn(req: ChatRequest):
         style_response = _strip_raw_italics(parsed.style_response).strip()
         if not style_response and resolved_language == "en":
             style_response = local_content.style_response
+        if is_pyq_query and resolved_language == "en" and pyq_entries:
+            style_response = _fallback_exam_style_response(
+                active_id,
+                syllabus_context,
+                [str(keyword) for keyword in pyq_entries[0]["keywords"]],
+            )
         native_probe_fallbacks = {
             "kn": f"{CURRICULUM[active_id]['title']} ಅನ್ನು ಒಂದು ಉದಾಹರಣೆಯಲ್ಲಿ ನೀವು ಹೇಗೆ ಅನ್ವಯಿಸುತ್ತೀರಿ?",
             "hi": f"आप {CURRICULUM[active_id]['title']} को किसी उदाहरण में कैसे लागू करेंगे?",
@@ -1264,7 +1303,22 @@ def chat_turn(req: ChatRequest):
                 f"Can you apply {CURRICULUM[active_id]['title']} to a concrete example?",
             ) if resolved_language == "en" else native_probe_fallbacks[resolved_language],
         )
-        if req.answer_mode == "vtu_exam":
+        if is_pyq_query and pyq_entries:
+            reply_text = (
+                f"{_format_pyq_question_list(pyq_entries)}\n\n"
+                "**VTU Marking-Scheme Answer:**\n"
+                f"**Definition (1-2 Marks):**\n- {core_definition}\n\n"
+                "**Key Points / Steps (2-4 Marks):**\n"
+                + "\n".join(f"- {point}" for point in key_exam_points[:5])
+                + f"\n\n**Worked Example (2 Marks):**\n- {concrete_example}\n\n"
+                f"{style_response}\n\n**Quick Check:**\n- {socratic_question}"
+            ).strip()
+        elif is_pyq_query:
+            reply_text = (
+                "**PYQ Availability:**\n"
+                "- No curated PYQ records are available for this active topic."
+            )
+        elif req.answer_mode == "vtu_exam":
             style_response = _fallback_exam_style_response(active_id, syllabus_context)
             reply_text = (
                 f"**Definition (1-2 Marks):**\n{core_definition}\n\n"
@@ -1388,7 +1442,7 @@ def chat_turn(req: ChatRequest):
         "token_savings_pct": token_savings_pct,
         "cpu_overhead_ms": cpu_overhead_ms,
         "sources": _source_metadata(syllabus_context) if is_conceptual_explanation else [],
-        "answer_mode": req.answer_mode,
+        "answer_mode": "vtu_exam" if is_pyq_query else req.answer_mode,
         "nodes": dag_doc["nodes"],
     }
 
